@@ -71,6 +71,15 @@ pub struct CoverageArgs {
     /// Integration test targets to cover; repeat to select multiple targets.
     #[arg(long = "test", value_name = "NAME")]
     tests: Vec<String>,
+    /// Run cargo offline, using only already-downloaded dependencies
+    #[arg(long)]
+    offline: bool,
+    /// Print the invocation as one JSON document, then exit without running it
+    #[arg(long)]
+    dry_run_json: bool,
+    /// List files with no covered lines from a saved JSON summary, then exit
+    #[arg(long, value_name = "PATH")]
+    uncovered: Option<PathBuf>,
     /// Cargo features to enable; repeat to select multiple features
     #[arg(long = "features", value_name = "FEATURES")]
     features: Vec<String>,
@@ -121,6 +130,8 @@ fn validate_manifest(path: &Path) -> Result<PathBuf, CliError> {
     Ok(canonical)
 }
 
+/// The report destination as the child sees it: a relative path is resolved
+/// against the manifest's directory, since the child runs there.
 /// Where `--format html` writes when `--output` is not given.
 const DEFAULT_HTML_DIR: &str = "target/llvm-cov/html";
 
@@ -169,6 +180,34 @@ fn report_destination(args: &CoverageArgs, manifest: Option<&Path>) -> Option<Pa
     })
 }
 
+/// A successful LCOV run must leave a readable, nonempty report behind.
+fn check_lcov_artifact(path: &Path) -> Result<(), CliError> {
+    let unreadable = |err: std::io::Error| {
+        CliError(format!(
+            "cargo llvm-cov succeeded but the LCOV report {} could not be read: {err}",
+            path.display()
+        ))
+    };
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(CliError(format!(
+            "cargo llvm-cov succeeded but the LCOV report {} is empty or not a file",
+            path.display()
+        )));
+    }
+    std::fs::File::open(path).map(|_| ()).map_err(unreadable)
+}
+
+/// The directory a run would move into, as far as a dry run can tell without
+/// touching the filesystem: the parent of `--manifest-path`, when it has one.
+fn preview_working_dir(args: &CoverageArgs) -> Option<PathBuf> {
+    args.manifest_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
  main
 fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
     args.output.clone().or_else(|| match args.format {
@@ -181,7 +220,18 @@ fn report_path(args: &CoverageArgs) -> Option<PathBuf> {
 }
 
 pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
+    if let Some(summary) = &args.uncovered {
+        return report_uncovered(summary);
+    }
     let invocation = Invocation::new(&args, out)?;
+
+    if args.dry_run_json {
+        println!(
+            "{}",
+            invocation.to_json(preview_working_dir(&args).as_deref())
+        );
+        return Ok(());
+    }
 
     if args.dry_run {
         println!("{invocation}");
@@ -201,6 +251,7 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
             )));
         }
     }
+    check_llvm_cov_version(args.offline)?;
  fix/issues-581-588-592-593
     // The version preflight and the run itself share one working directory.
     let workdir: Option<&Path> = manifest
@@ -245,6 +296,10 @@ pub fn run(args: CoverageArgs, out: Output) -> Result<(), CliError> {
         )));
     }
 
+    if matches!(args.format, Format::Lcov) {
+        if let Some(path) = report_destination(&args, manifest.as_deref()) {
+            check_lcov_artifact(&path)?;
+        }
  fix/issues-581-588-592-593
     if wants_html(&args) {
         check_html_index(&html_index_path(&args, manifest.as_deref()))?;
@@ -494,6 +549,31 @@ pub fn validate_json_summary(json: &str) -> Result<MetricTotals, String> {
     Ok(lines)
 }
 
+/// Prints the wholly uncovered files of a saved summary, one per line. Needs
+/// neither cargo nor cargo-llvm-cov, and only reads `path`.
+fn report_uncovered(path: &Path) -> Result<(), CliError> {
+    let json = std::fs::read_to_string(path).map_err(|err| {
+        CliError(format!(
+            "cannot read coverage summary {}: {err}",
+            path.display()
+        ))
+    })?;
+    let files = uncovered_files(&json).map_err(|err| {
+        CliError(format!(
+            "{} is not a valid coverage summary: {err}",
+            path.display()
+        ))
+    })?;
+    for file in files {
+        println!("{file}");
+    }
+    Ok(())
+}
+
+/// Files of a valid summary that have instrumented lines but none covered.
+/// Files with zero instrumented lines are not reported.
+pub fn uncovered_files(json: &str) -> Result<Vec<String>, String> {
+    validate_json_summary(json)?;
 /// Checks each instrumented file's line coverage against `min` percent, so a
 /// high aggregate cannot hide one uncovered file. A file at exactly `min`
 /// passes; a file with zero instrumented lines has nothing to cover and is
@@ -505,6 +585,26 @@ pub fn check_file_floor(json: &str, min: f64) -> Result<(), String> {
         .pointer("/data/0/files")
         .and_then(|v| v.as_array())
         .ok_or("missing array field `data[0].files`")?;
+    let mut uncovered = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let name = file
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("`data[0].files[{index}].filename` must be a string"))?;
+        let lines = file
+            .pointer("/summary/lines")
+            .ok_or_else(|| format!("`data[0].files[{index}].summary.lines` is missing"))?;
+        let field = |key: &str| {
+            lines
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("`data[0].files[{index}].summary.lines.{key}` is invalid"))
+        };
+        if field("count")? > 0 && field("covered")? == 0 {
+            uncovered.push(name.to_string());
+        }
+    }
+    Ok(uncovered)
     for (index, file) in files.iter().enumerate() {
         let lines = file
             .pointer("/summary/lines")
@@ -720,6 +820,9 @@ impl Invocation {
             envs.push(("CARGO_TERM_COLOR", "never"));
             envs.push(("NO_COLOR", "1"));
         }
+        if args.offline {
+            envs.push(("CARGO_NET_OFFLINE", "true"));
+        }
         match out.verbosity {
             Verbosity::Quiet => push("--quiet"),
             Verbosity::Normal => {}
@@ -737,6 +840,28 @@ impl Invocation {
             program: "cargo",
             args: cargo_args,
             envs,
+        })
+    }
+
+    /// A machine-readable preview: the program, the ordered argument array,
+    /// the explicit environment overrides (never the inherited environment)
+    /// and the working directory the child would use, if it changes.
+    pub fn to_json(&self, working_dir: Option<&Path>) -> serde_json::Value {
+        let env: serde_json::Map<String, serde_json::Value> = self
+            .envs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "program": self.program,
+            "args": self.args,
+            "env": env,
+            "working_dir": working_dir.map(|dir| dir.to_string_lossy().into_owned()),
         })
     }
 
@@ -815,6 +940,13 @@ fn validate_version(output: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The `cargo llvm-cov --version` probe; offline when the run is, so both
+/// child commands see the same cargo network setting.
+fn version_command(offline: bool) -> Command {
+    let mut command = Command::new("cargo");
+    command.args(["llvm-cov", "--version"]);
+    if offline {
+        command.env("CARGO_NET_OFFLINE", "true");
 /// The `cargo llvm-cov --version` probe, run in `dir` when given so it
 /// resolves the same project toolchain as the coverage run.
 fn version_command(dir: Option<&Path>) -> Command {
@@ -826,6 +958,8 @@ fn version_command(dir: Option<&Path>) -> Command {
     command
 }
 
+fn check_llvm_cov_version(offline: bool) -> Result<(), CliError> {
+    let output = version_command(offline)
 fn check_llvm_cov_version(dir: Option<&Path>) -> Result<(), CliError> {
     let output = version_command(dir)
         .output()
@@ -899,6 +1033,9 @@ mod tests {
             dry_run: false,
             packages: Vec::new(),
             tests: Vec::new(),
+            offline: false,
+            dry_run_json: false,
+            uncovered: None,
             features: Vec::new(),
             no_default_features: false,
             min_file_lines: None,
@@ -1254,6 +1391,132 @@ mod tests {
     }
 
     #[test]
+    fn lcov_artifact_must_exist_and_be_nonempty() {
+        let base = std::env::temp_dir().join(format!("testkit-lcov-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("missing.info");
+        let empty = base.join("empty.info");
+        let custom = base.join("custom.info");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&custom, "TN:\nend_of_record\n").unwrap();
+
+        let err = check_lcov_artifact(&missing).expect_err("no report was written");
+        assert!(err.0.contains("missing.info"), "{err}");
+        let err = check_lcov_artifact(&empty).expect_err("empty report");
+        assert!(err.0.contains("empty"), "{err}");
+        assert!(check_lcov_artifact(&custom).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lcov_destination_follows_the_output_flag_and_manifest() {
+        let mut request = args(Format::Lcov, None, false);
+        assert_eq!(
+            report_destination(&request, None),
+            Some(PathBuf::from("lcov.info"))
+        );
+        request.output = Some("out/custom.info".into());
+        assert_eq!(
+            report_destination(&request, Some(Path::new("/proj/Cargo.toml"))),
+            Some(PathBuf::from("/proj/out/custom.info"))
+        );
+    }
+
+    #[test]
+    fn offline_sets_cargo_net_offline_for_both_commands() {
+        let mut request = args(Format::Text, None, false);
+        request.offline = true;
+        let invocation = Invocation::new(&request, normal()).unwrap();
+        assert_eq!(invocation.envs, [("CARGO_NET_OFFLINE", "true")]);
+        assert!(invocation
+            .to_string()
+            .starts_with("CARGO_NET_OFFLINE=true cargo llvm-cov test"));
+
+        let envs: Vec<_> = version_command(true)
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_str().unwrap().to_string(),
+                    v.map(|v| v.to_str().unwrap().to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs,
+            [("CARGO_NET_OFFLINE".to_string(), Some("true".to_string()))]
+        );
+    }
+
+    #[test]
+    fn without_offline_the_parent_environment_is_left_alone() {
+        let invocation = Invocation::new(&args(Format::Text, None, false), normal()).unwrap();
+        assert!(invocation.envs.is_empty());
+        assert_eq!(version_command(false).get_envs().count(), 0);
+    }
+
+    #[test]
+    fn json_preview_is_one_document_with_exact_argument_boundaries() {
+        let mut request = args(Format::Text, None, false);
+        request.test_args = vec!["two words".into(), String::new()];
+        request.manifest_path = Some("proj/Cargo.toml".into());
+        let invocation = Invocation::new(&request, out(Verbosity::Normal, false)).unwrap();
+        let text = invocation
+            .to_json(preview_working_dir(&request).as_deref())
+            .to_string();
+
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["program"], "cargo");
+        let forwarded: Vec<&str> = parsed["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(forwarded, invocation.args);
+        assert!(forwarded.ends_with(&["--", "two words", ""]));
+        assert_eq!(parsed["working_dir"], "proj");
+        assert_eq!(parsed["env"].as_object().unwrap().len(), 2);
+        assert_eq!(parsed["env"]["NO_COLOR"], "1");
+    }
+
+    #[test]
+    fn json_preview_without_overrides_has_an_empty_env_and_no_directory() {
+        let invocation = Invocation::new(&args(Format::Text, None, false), normal()).unwrap();
+        let parsed = invocation.to_json(None);
+        assert!(parsed["env"].as_object().unwrap().is_empty());
+        assert!(parsed["working_dir"].is_null());
+    }
+
+    fn summary_with_files(files: serde_json::Value) -> String {
+        let zero = serde_json::json!({ "count": 0, "covered": 0, "percent": 0 });
+        serde_json::json!({
+            "type": "llvm.coverage.json.export",
+            "version": "2.0.1",
+            "data": [{
+                "files": files,
+                "totals": { "lines": zero, "functions": zero, "regions": zero }
+            }]
+        })
+        .to_string()
+    }
+
+    fn line_summary(name: &str, count: u64, covered: u64) -> serde_json::Value {
+        serde_json::json!({
+            "filename": name,
+            "summary": { "lines": { "count": count, "covered": covered, "percent": 0 } }
+        })
+    }
+
+    #[test]
+    fn uncovered_files_lists_only_wholly_uncovered_files() {
+        let json = summary_with_files(serde_json::json!([
+            line_summary("src/covered.rs", 10, 5),
+            line_summary("src/uncovered.rs", 4, 0),
+            line_summary("src/empty.rs", 0, 0),
+        ]));
+        assert_eq!(
+            uncovered_files(&json),
+            Ok(vec!["src/uncovered.rs".to_string()])
     fn export_version_must_be_numeric_major_minor_patch() {
         assert!(validate_json_summary(&SAMPLE.replace("\"2.0.1\"", "\"2.7.19\"")).is_ok());
         for bad in ["2.invalid", "2", "", "2.0", "2.0.1.9", "2..1", "2.0.-1"] {
@@ -1507,6 +1770,15 @@ mod tests {
     }
 
     #[test]
+    fn uncovered_report_reads_the_file_without_modifying_it() {
+        let path =
+            std::env::temp_dir().join(format!("testkit-uncovered-{}.json", std::process::id()));
+        let json = summary_with_files(serde_json::json!([line_summary("src/a.rs", 2, 0)]));
+        std::fs::write(&path, &json).unwrap();
+        assert!(report_uncovered(&path).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+        let _ = std::fs::remove_file(&path);
+        assert!(report_uncovered(&path).is_err());
     fn drain_tail_bounds_retained_output_and_reports_truncation() {
         use std::io::Read as _;
         let (kept, truncated) = drain_tail(std::io::repeat(b'x').take(1_000_000), 16);
