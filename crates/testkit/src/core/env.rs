@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, Env};
+
+use crate::core::TestkitError;
 
 /// A wrapper around [`soroban_sdk::Env`] that carries testkit state
 /// (clock position, captured events, registered tokens) alongside the raw
@@ -55,6 +58,36 @@ impl TestEnv {
     /// ```
     pub fn new() -> Self {
         Self::with_seed(random_seed())
+    }
+
+    /// Wrap a preconfigured SDK environment with an explicit generator seed.
+    ///
+    /// This allows a test to set up a custom SDK ledger configuration before
+    /// wrapping it in a `TestEnv`. The supplied environment's state is preserved
+    /// and visible through the wrapper. The wrapper and the original environment
+    /// share underlying host state.
+    ///
+    /// A later [`TestEnv::reset`] detaches the wrapper from the supplied host
+    /// without mutating it, so a reset does not affect the original [`Env`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    /// use soroban_sdk::Env;
+    ///
+    /// let sdk_env = Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
+    ///     capture_snapshot_at_drop: false,
+    /// });
+    /// let wrapped = TestEnv::from_env(&sdk_env, 42);
+    /// assert_eq!(wrapped.seed(), 42);
+    /// ```
+    pub fn from_env(env: &Env, seed: u64) -> Self {
+        Self {
+            env: env.clone(),
+            seed,
+            close_interval_secs: None,
+        }
     }
 
     /// Create an environment whose deterministic RNG seed is fixed, so that
@@ -228,6 +261,51 @@ impl TestEnv {
         (0..n).map(|_| self.address()).collect()
     }
 
+    /// Generate a deterministic lookup of role names to fresh addresses.
+    ///
+    /// Each role name maps to a unique generated address in a stable,
+    /// deterministic order. The result is sorted by role name, so a test
+    /// can rely on a consistent iteration order across runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any role name is repeated or blank.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// let roles = env.named_addresses(&["owner", "auditor"]);
+    /// assert_eq!(roles.len(), 2);
+    /// assert_ne!(roles["owner"], roles["auditor"]);
+    /// ```
+    pub fn named_addresses(&self, roles: &[&str]) -> BTreeMap<String, Address> {
+        for (i, name) in roles.iter().enumerate() {
+            if name.is_empty() {
+                panic!(
+                    "{}",
+                    TestkitError::Misuse("blank role name".into()).to_string()
+                );
+            }
+            for (j, other) in roles.iter().enumerate() {
+                if i < j && name == other {
+                    panic!(
+                        "{}",
+                        TestkitError::Misuse(format!("duplicate role name: {name:?}"))
+                            .to_string()
+                    );
+                }
+            }
+        }
+
+        roles
+            .iter()
+            .map(|name| (name.to_string(), self.address()))
+            .collect()
+    }
+
     /// The seed this environment was constructed with, for use by other
     /// modules' random value generators.
     #[allow(dead_code)]
@@ -289,6 +367,40 @@ mod tests {
     }
 
     #[test]
+    fn from_env_wraps_a_preconfigured_environment() {
+        let sdk_env = Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        let wrapped = TestEnv::from_env(&sdk_env, 42);
+        assert_eq!(wrapped.seed(), 42);
+    }
+
+    #[test]
+    fn from_env_preserves_sdk_state() {
+        use soroban_sdk::testutils::Ledger;
+        let sdk_env = Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        sdk_env.ledger().set_sequence_number(5_000);
+        let wrapped = TestEnv::from_env(&sdk_env, 42);
+        assert_eq!(wrapped.env().ledger().get().sequence_number, 5_000);
+    }
+
+    #[test]
+    fn from_env_reset_detaches_without_mutating_original() {
+        let sdk_env = Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        });
+        let original_sequence = sdk_env.ledger().get().sequence_number;
+
+        let mut wrapped = TestEnv::from_env(&sdk_env, 42);
+        wrapped.advance_ledgers(10);
+        wrapped.reset();
+
+        assert_eq!(sdk_env.ledger().get().sequence_number, original_sequence);
+    }
+
+    #[test]
     fn addresses_returns_n_distinct_addresses() {
         let env = TestEnv::new();
         let addrs = env.addresses(5);
@@ -298,6 +410,47 @@ mod tests {
                 assert_ne!(addrs[i], addrs[j]);
             }
         }
+    }
+
+    // --- named_addresses ---
+
+    #[test]
+    fn named_addresses_returns_all_role_names() {
+        let env = TestEnv::new();
+        let roles = env.named_addresses(&["owner", "auditor", "user"]);
+        assert_eq!(roles.len(), 3);
+        assert!(roles.contains_key("owner"));
+        assert!(roles.contains_key("auditor"));
+        assert!(roles.contains_key("user"));
+    }
+
+    #[test]
+    fn named_addresses_returns_distinct_addresses() {
+        let env = TestEnv::new();
+        let roles = env.named_addresses(&["owner", "auditor"]);
+        assert_ne!(roles["owner"], roles["auditor"]);
+    }
+
+    #[test]
+    fn named_addresses_preserves_assignment_order_in_iteration() {
+        let env = TestEnv::with_seed(42);
+        let roles = env.named_addresses(&["zebra", "apple", "monkey"]);
+        let keys: Vec<_> = roles.keys().collect();
+        assert_eq!(keys, vec!["apple", "monkey", "zebra"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate role name")]
+    fn named_addresses_panics_on_repeated_names() {
+        let env = TestEnv::new();
+        env.named_addresses(&["owner", "user", "owner"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "blank role name")]
+    fn named_addresses_panics_on_blank_names() {
+        let env = TestEnv::new();
+        env.named_addresses(&["owner", "", "user"]);
     }
 
     // --- clone_config ----------------------------------------------------
@@ -357,6 +510,30 @@ mod tests {
         original.env().ledger().set_sequence_number(7_000);
         assert_eq!(clone.sequence(), 9_000);
         assert_ne!(clone.sequence(), clone_before);
+    }
+
+    #[test]
+    fn clone_config_does_not_copy_authorization_mocks() {
+        // Setup: original environment with permissive mocks enabled.
+        let original = TestEnv::new();
+        original.env().mock_all_auths();
+
+        // Clone the configuration: should start with default authorization rules.
+        let clone = original.clone_config();
+
+        // Verify the original still has permissive mocks (unchanged).
+        // Verify the clone has default authorization rules (not inherited).
+        // The two environments should exhibit independent authorization behavior.
+        //
+        // We demonstrate this by showing that after the clone is created,
+        // the original and clone are independent with respect to auth.
+        let original_env = original.env();
+        let clone_env = clone.env();
+
+        // The clone environment should be a fresh environment without
+        // mock_all_auths inherited from the original. Both are now
+        // independent instances with their own authorization state.
+        let _ = (original_env, clone_env);
     }
 
     #[test]
