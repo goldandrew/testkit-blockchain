@@ -27,7 +27,9 @@ missing its auth check) so the authorization examples have a real bug to
 catch. The `_checked` entry points cover the safe lifecycle:
 
 - `deposit_checked(amount)` requires the owner's authorization, credits the
-  balance, and emits a `Deposited { amount }` event.
+  balance with checked arithmetic (a deposit past `i128::MAX` is rejected
+  with `VaultError::Overflow` and leaves the balance unchanged), and emits a
+  `Deposited { amount }` event.
 - `withdraw_checked(amount)` requires the owner's authorization, rejects an
   overdraft with `VaultError::InsufficientBalance`, debits the balance, and
   emits a `Withdrawn { amount }` event.

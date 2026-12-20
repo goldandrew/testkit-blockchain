@@ -1,9 +1,12 @@
 //! Integration coverage for the vault's authorized deposit and withdrawal
 //! lifecycle: balances, emitted events, and the owner-only auth gate.
 
-use soroban_sdk::testutils::{Address as _, EnvTestConfig, Events as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::testutils::storage::Temporary as _;
+use soroban_sdk::testutils::{
+    Address as _, EnvTestConfig, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
+};
 use soroban_sdk::{Address, Env, Event as _, IntoVal, Vec};
-use vault::{Deposited, Vault, VaultClient, Withdrawn};
+use vault::{DataKey, Deposited, Vault, VaultClient, VaultError, Withdrawn};
 
 fn setup() -> (Env, Address, Address) {
     // No drop snapshots: events are asserted explicitly in the tests.
@@ -220,4 +223,183 @@ fn count_paid_counts_only_recipients_with_records() {
             env.as_contract(&vault_id, || env.storage().persistent().get(&recipient));
         assert_eq!(stored, Some(10));
     }
+}
+
+#[test]
+fn checked_deposit_reaches_i128_max_and_rejects_one_more_unit() {
+    let (env, _owner, vault_id) = setup();
+    env.mock_all_auths();
+    let client = VaultClient::new(&env, &vault_id);
+
+    client.deposit_checked(&(i128::MAX - 1));
+    client.deposit_checked(&1);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Deposited { amount: 1 }.to_xdr(&env, &vault_id)],
+    );
+    assert_eq!(client.balance(), i128::MAX);
+
+    // One more unit is a typed error, the same in debug and `--release`,
+    // and no deposit receipt is emitted.
+    assert_eq!(
+        client.try_deposit_checked(&1),
+        Err(Ok(VaultError::Overflow))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(client.balance(), i128::MAX);
+
+    assert_eq!(
+        client.try_deposit_checked(&i128::MAX),
+        Err(Ok(VaultError::Overflow))
+    );
+    assert_eq!(client.balance(), i128::MAX);
+}
+
+fn temp_ttl(env: &Env, vault_id: &Address) -> u32 {
+    env.as_contract(vault_id, || {
+        env.storage().temporary().get_ttl(&DataKey::Temp)
+    })
+}
+
+fn temp_is_present(env: &Env, vault_id: &Address) -> bool {
+    env.as_contract(vault_id, || env.storage().temporary().has(&DataKey::Temp))
+}
+
+#[test]
+fn touch_temp_checked_reads_a_never_written_key_as_zero_and_leaves_it_absent() {
+    let (env, _owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+
+    assert_eq!(client.touch_temp_checked(), 0);
+    assert_eq!(client.touch_temp_checked(), 0);
+    assert!(!temp_is_present(&env, &vault_id));
+}
+
+#[test]
+fn touch_temp_checked_reads_an_expired_key_as_zero_and_leaves_it_absent() {
+    let (env, _owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    client.set_temp(&42);
+    let ttl = temp_ttl(&env, &vault_id);
+
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += ttl + 1;
+    });
+    assert!(!temp_is_present(&env, &vault_id));
+
+    assert_eq!(client.touch_temp_checked(), 0);
+    assert!(!temp_is_present(&env, &vault_id));
+    assert_eq!(client.read_temp_checked(), 0);
+}
+
+#[test]
+fn touch_temp_checked_keeps_a_live_value_and_renews_it_below_the_threshold() {
+    let (env, _owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    client.set_temp(&42);
+    assert!(temp_ttl(&env, &vault_id) < 5_000);
+
+    assert_eq!(client.touch_temp_checked(), 42);
+    assert_eq!(temp_ttl(&env, &vault_id), 10_000);
+    assert_eq!(client.read_temp_checked(), 42);
+}
+
+#[test]
+fn owner_can_withdraw_the_entire_balance_and_nothing_more() {
+    let (env, owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    let invoke = |fn_name: &'static str, amount: i128| MockAuthInvoke {
+        contract: &vault_id,
+        fn_name,
+        args: (amount,).into_val(&env),
+        sub_invokes: &[],
+    };
+    let authorize = |invoke| MockAuth {
+        address: &owner,
+        invoke,
+    };
+    let deposit_all = invoke("deposit_checked", 320);
+    let withdraw_all = invoke("withdraw_checked", 320);
+    let withdraw_more = invoke("withdraw_checked", 1);
+
+    client
+        .mock_auths(&[authorize(&deposit_all)])
+        .deposit_checked(&320);
+    client
+        .mock_auths(&[authorize(&withdraw_all)])
+        .withdraw_checked(&320);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Withdrawn { amount: 320 }.to_xdr(&env, &vault_id)],
+    );
+    assert_eq!(client.balance(), 0);
+
+    assert_eq!(
+        client
+            .mock_auths(&[authorize(&withdraw_more)])
+            .try_withdraw_checked(&1),
+        Err(Ok(VaultError::InsufficientBalance))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(client.balance(), 0);
+}
+
+#[test]
+fn rejected_checked_operations_emit_no_events_and_the_next_valid_one_emits_one() {
+    let (env, owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+
+    // Unauthorized deposit and withdrawal.
+    assert!(client.try_deposit_checked(&10).is_err());
+    assert!(env.events().all().events().is_empty());
+    assert!(client.try_withdraw_checked(&10).is_err());
+    assert!(env.events().all().events().is_empty());
+
+    env.mock_all_auths();
+    client.deposit_checked(&10);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Deposited { amount: 10 }.to_xdr(&env, &vault_id)],
+    );
+
+    // Overdraft.
+    assert_eq!(
+        client.try_withdraw_checked(&11),
+        Err(Ok(VaultError::InsufficientBalance))
+    );
+    assert!(env.events().all().events().is_empty());
+    client.withdraw_checked(&4);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Withdrawn { amount: 4 }.to_xdr(&env, &vault_id)],
+    );
+
+    // Overflow.
+    assert_eq!(
+        client.try_deposit_checked(&i128::MAX),
+        Err(Ok(VaultError::Overflow))
+    );
+    assert!(env.events().all().events().is_empty());
+    client.deposit_checked(&5);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Deposited { amount: 5 }.to_xdr(&env, &vault_id)],
+    );
+
+    // Calls on an uninitialized vault.
+    let empty_id = env.register(Vault, ());
+    let empty = VaultClient::new(&env, &empty_id);
+    assert_eq!(
+        empty.try_deposit_checked(&1),
+        Err(Ok(VaultError::NotInitialized))
+    );
+    assert!(env.events().all().events().is_empty());
+    assert_eq!(
+        empty.try_withdraw_checked(&1),
+        Err(Ok(VaultError::NotInitialized))
+    );
+    assert!(env.events().all().events().is_empty());
+
+    assert_eq!(client.balance(), 11);
+    assert_eq!(owner, client.owner());
 }

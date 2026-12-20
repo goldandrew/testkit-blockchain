@@ -23,6 +23,8 @@ pub enum DataKey {
 pub enum VaultError {
     NotInitialized = 1,
     InsufficientBalance = 2,
+    /// A checked deposit would push the balance past `i128::MAX`.
+    Overflow = 3,
 }
 
 /// Emitted whenever `deposit` or `deposit_checked` credits the vault.
@@ -84,7 +86,15 @@ impl Vault {
             .get(&DataKey::Owner)
             .ok_or(VaultError::NotInitialized)?;
         owner.require_auth();
-        Self::deposit(env, amount)
+        let balance: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Balance)
+            .ok_or(VaultError::NotInitialized)?;
+        let updated = balance.checked_add(amount).ok_or(VaultError::Overflow)?;
+        env.storage().instance().set(&DataKey::Balance, &updated);
+        Deposited { amount }.publish(&env);
+        Ok(())
     }
 
     /// Deliberately missing the owner auth check: any caller can drain the
@@ -181,16 +191,16 @@ impl Vault {
     }
 
     /// The fixed version: extends the TTL on every read, keeping the
-    /// temporary entry alive for as long as it's actively used.
+    /// temporary entry alive for as long as it's actively used. A missing
+    /// or expired entry reads as `0` and is left absent, since extending
+    /// the TTL of an entry that does not exist traps.
     pub fn touch_temp_checked(env: Env) -> i128 {
-        let value = env
-            .storage()
-            .temporary()
-            .get(&DataKey::Temp)
-            .unwrap_or(0);
-        env.storage()
-            .temporary()
-            .extend_ttl(&DataKey::Temp, 5_000, 10_000);
+        let storage = env.storage().temporary();
+        if !storage.has(&DataKey::Temp) {
+            return 0;
+        }
+        let value = storage.get(&DataKey::Temp).unwrap_or(0);
+        storage.extend_ttl(&DataKey::Temp, 5_000, 10_000);
         value
     }
 
