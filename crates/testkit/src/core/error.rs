@@ -76,6 +76,34 @@ impl TestkitError {
             TestkitError::Misuse(_) => "TESTKIT_MISUSE",
         }
     }
+
+    /// Borrow the detail text without the display prefix.
+    ///
+    /// Returns the message exactly as it was stored, including Unicode and
+    /// line breaks, without the variant-specific prefix that
+    /// [`Display`](std::fmt::Display) adds. Use it when a custom reporter needs
+    /// the original message rather than the rendered one. The variant code and
+    /// the `Display` output are unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestkitError;
+    ///
+    /// let err = TestkitError::Misuse("events were never captured".into());
+    /// assert_eq!(err.detail(), "events were never captured");
+    /// assert_eq!(
+    ///     err.to_string(),
+    ///     "misuse of testkit API: events were never captured"
+    /// );
+    /// ```
+    pub fn detail(&self) -> &str {
+        match self {
+            TestkitError::AssertionFailed(detail)
+            | TestkitError::DecodeFailed(detail)
+            | TestkitError::Misuse(detail) => detail.as_str(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -183,5 +211,35 @@ mod tests {
                 "misuse of testkit API: advance_days(2) requires a positive duration",
             ]
         );
+    }
+
+    // --- detail ----------------------------------------------------------
+
+    #[test]
+    fn detail_returns_the_stored_text_without_the_prefix() {
+        let text = "expected balance of `alice` to be 100, found 90";
+        let err = TestkitError::AssertionFailed(text.into());
+        assert_eq!(err.detail(), text);
+        assert!(err.to_string().starts_with("assertion failed: "));
+    }
+
+    #[test]
+    fn detail_preserves_unicode_and_line_breaks() {
+        let text = "line one\nline two\nприём данных";
+        assert_eq!(TestkitError::Misuse(text.into()).detail(), text);
+    }
+
+    #[test]
+    fn detail_is_the_payload_of_every_variant() {
+        assert_eq!(TestkitError::AssertionFailed("a".into()).detail(), "a");
+        assert_eq!(TestkitError::DecodeFailed("d".into()).detail(), "d");
+        assert_eq!(TestkitError::Misuse("m".into()).detail(), "m");
+    }
+
+    #[test]
+    fn detail_of_an_empty_message_is_empty_and_display_is_unchanged() {
+        let err = TestkitError::DecodeFailed(String::new());
+        assert_eq!(err.detail(), "");
+        assert_eq!(err.to_string(), "failed to decode value: ");
     }
 }
