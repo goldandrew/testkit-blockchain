@@ -79,6 +79,9 @@ impl TestkitError {
 
     /// Borrow the detail text without the display prefix.
     ///
+    /// Returns the original detail exactly as stored, including Unicode and
+    /// line breaks, without the variant-specific prefix that appears in the
+    /// [`Display`](std::fmt::Display) output.
     /// Returns the message exactly as it was stored, including Unicode and
     /// line breaks, without the variant-specific prefix that
     /// [`Display`](std::fmt::Display) adds. Use it when a custom reporter needs
@@ -92,6 +95,13 @@ impl TestkitError {
     ///
     /// let err = TestkitError::Misuse("events were never captured".into());
     /// assert_eq!(err.detail(), "events were never captured");
+    /// assert_eq!(err.to_string(), "misuse of testkit API: events were never captured");
+    /// ```
+    pub fn detail(&self) -> &str {
+        match self {
+            TestkitError::AssertionFailed(detail) => detail,
+            TestkitError::DecodeFailed(detail) => detail,
+            TestkitError::Misuse(detail) => detail,
     /// assert_eq!(
     ///     err.to_string(),
     ///     "misuse of testkit API: events were never captured"
@@ -213,6 +223,12 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detail_returns_the_exact_string_without_prefix() {
+        let detail_text = "expected balance of `alice` to be 100, found 90";
+        let err = TestkitError::AssertionFailed(detail_text.into());
+        assert_eq!(err.detail(), detail_text);
+        assert!(!err.to_string().contains(detail_text));
     // --- detail ----------------------------------------------------------
 
     #[test]
@@ -225,6 +241,27 @@ mod tests {
 
     #[test]
     fn detail_preserves_unicode_and_line_breaks() {
+        let detail_text = "line one\nline two\nприём данных";
+        let err = TestkitError::Misuse(detail_text.into());
+        assert_eq!(err.detail(), detail_text);
+    }
+
+    #[test]
+    fn detail_matches_all_variants() {
+        let cases = [
+            (
+                TestkitError::AssertionFailed("assertion detail".into()),
+                "assertion detail",
+            ),
+            (
+                TestkitError::DecodeFailed("decode detail".into()),
+                "decode detail",
+            ),
+            (TestkitError::Misuse("misuse detail".into()), "misuse detail"),
+        ];
+        for (err, expected_detail) in &cases {
+            assert_eq!(err.detail(), *expected_detail);
+        }
         let text = "line one\nline two\nприём данных";
         assert_eq!(TestkitError::Misuse(text.into()).detail(), text);
     }
