@@ -21,6 +21,9 @@ fn authorized_deposit_and_withdrawal_lifecycle_tracks_balance_and_events() {
     let (env, owner, vault_id) = setup();
     let client = VaultClient::new(&env, &vault_id);
 
+    assert_eq!(client.owner(), owner);
+    assert_eq!(client.balance(), 0);
+
     client
         .mock_auths(&[MockAuth {
             address: &owner,
@@ -55,6 +58,168 @@ fn authorized_deposit_and_withdrawal_lifecycle_tracks_balance_and_events() {
     assert_eq!(
         withdrawal_events,
         std::vec![Withdrawn { amount: 150 }.to_xdr(&env, &vault_id)],
+    );
+}
+
+#[test]
+fn repeated_initialization_preserves_the_original_owner_and_deposits() {
+    let (env, owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    let replacement_owner = Address::generate(&env);
+
+    client
+        .mock_auths(&[MockAuth {
+            address: &owner,
+            invoke: &MockAuthInvoke {
+                contract: &vault_id,
+                fn_name: "deposit_checked",
+                args: (400_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .deposit_checked(&400);
+
+    assert!(matches!(
+        client.try_initialize(&replacement_owner),
+        Err(Ok(VaultError::AlreadyInitialized))
+    ));
+    assert_eq!(client.owner(), owner);
+    assert_eq!(client.balance(), 400);
+}
+
+#[test]
+fn uninitialized_checked_calls_report_not_initialized_without_writing_state() {
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
+    let vault_id = env.register(Vault, ());
+    let client = VaultClient::new(&env, &vault_id);
+
+    assert!(matches!(
+        client.try_owner(),
+        Err(Ok(VaultError::NotInitialized))
+    ));
+    assert!(matches!(
+        client.try_balance(),
+        Err(Ok(VaultError::NotInitialized))
+    ));
+    assert!(matches!(
+        client.try_deposit_checked(&10),
+        Err(Ok(VaultError::NotInitialized))
+    ));
+    assert!(matches!(
+        client.try_withdraw_checked(&10),
+        Err(Ok(VaultError::NotInitialized))
+    ));
+
+    let owner = Address::generate(&env);
+    client.initialize(&owner);
+    assert_eq!(client.owner(), owner);
+    assert_eq!(client.balance(), 0);
+}
+
+#[test]
+fn checked_operations_keep_two_vault_instances_and_auth_scopes_isolated() {
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
+    let owner_a = Address::generate(&env);
+    let owner_b = Address::generate(&env);
+    let vault_a = env.register(Vault, ());
+    let vault_b = env.register(Vault, ());
+    let client_a = VaultClient::new(&env, &vault_a);
+    let client_b = VaultClient::new(&env, &vault_b);
+    client_a.initialize(&owner_a);
+    client_b.initialize(&owner_b);
+
+    client_a
+        .mock_auths(&[MockAuth {
+            address: &owner_a,
+            invoke: &MockAuthInvoke {
+                contract: &vault_a,
+                fn_name: "deposit_checked",
+                args: (25_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .deposit_checked(&25);
+    client_b
+        .mock_auths(&[MockAuth {
+            address: &owner_b,
+            invoke: &MockAuthInvoke {
+                contract: &vault_b,
+                fn_name: "deposit_checked",
+                args: (10_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .deposit_checked(&10);
+
+    assert!(client_b
+        .mock_auths(&[MockAuth {
+            address: &owner_a,
+            invoke: &MockAuthInvoke {
+                contract: &vault_a,
+                fn_name: "deposit_checked",
+                args: (5_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_deposit_checked(&5)
+        .is_err());
+
+    assert_eq!(client_a.owner(), owner_a);
+    assert_eq!(client_a.balance(), 25);
+    assert_eq!(client_b.owner(), owner_b);
+    assert_eq!(client_b.balance(), 10);
+}
+
+#[test]
+fn checked_withdrawal_authorization_must_match_the_requested_amount() {
+    let (env, owner, vault_id) = setup();
+    let client = VaultClient::new(&env, &vault_id);
+    client
+        .mock_auths(&[MockAuth {
+            address: &owner,
+            invoke: &MockAuthInvoke {
+                contract: &vault_id,
+                fn_name: "deposit_checked",
+                args: (100_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .deposit_checked(&100);
+
+    assert!(client
+        .mock_auths(&[MockAuth {
+            address: &owner,
+            invoke: &MockAuthInvoke {
+                contract: &vault_id,
+                fn_name: "withdraw_checked",
+                args: (40_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_withdraw_checked(&30)
+        .is_err());
+    assert_eq!(client.balance(), 100);
+    assert!(env.events().all().is_empty());
+
+    client
+        .mock_auths(&[MockAuth {
+            address: &owner,
+            invoke: &MockAuthInvoke {
+                contract: &vault_id,
+                fn_name: "withdraw_checked",
+                args: (30_i128,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .withdraw_checked(&30);
+    assert_eq!(client.balance(), 70);
+    assert_eq!(
+        env.events().all(),
+        std::vec![Withdrawn { amount: 30 }.to_xdr(&env, &vault_id)],
     );
 }
 
