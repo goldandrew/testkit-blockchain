@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use soroban_sdk::testutils::Address as _;
 use soroban_sdk::{Address, Env};
+
+use crate::core::TestkitError;
 
 /// A wrapper around [`soroban_sdk::Env`] that carries testkit state
 /// (clock position, captured events, registered tokens) alongside the raw
@@ -228,6 +231,52 @@ impl TestEnv {
         (0..n).map(|_| self.address()).collect()
     }
 
+    /// Generate a lookup of role names to fresh addresses.
+    ///
+    /// Addresses are issued in the order the roles are given: the first role
+    /// receives the first address [`TestEnv::addresses`] would return, the
+    /// second role the second, and so on. Because generation is seeded, the
+    /// same seed always produces the same assignment. The result is a
+    /// [`BTreeMap`], so iteration visits roles in name order.
+    ///
+    /// Every name is checked before any address is generated, so a call that
+    /// panics leaves this environment's address sequence untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::Misuse`] if a role name is blank (empty
+    /// or whitespace only) or appears more than once.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// let roles = env.named_addresses(&["owner", "auditor"]);
+    /// assert_eq!(roles.len(), 2);
+    /// assert_ne!(roles["owner"], roles["auditor"]);
+    /// ```
+    pub fn named_addresses(&self, roles: &[&str]) -> BTreeMap<String, Address> {
+        let mut seen = BTreeSet::new();
+        for &name in roles {
+            if name.trim().is_empty() {
+                panic!("{}", TestkitError::Misuse("blank role name".into()));
+            }
+            if !seen.insert(name) {
+                panic!(
+                    "{}",
+                    TestkitError::Misuse(format!("duplicate role name: {name:?}"))
+                );
+            }
+        }
+
+        roles
+            .iter()
+            .map(|&name| (name.to_string(), self.address()))
+            .collect()
+    }
+
     /// The seed this environment was constructed with, for use by other
     /// modules' random value generators.
     #[allow(dead_code)]
@@ -298,6 +347,68 @@ mod tests {
                 assert_ne!(addrs[i], addrs[j]);
             }
         }
+    }
+
+    // --- named_addresses ---------------------------------------------------
+
+    #[test]
+    fn named_addresses_maps_each_role_to_a_distinct_address() {
+        let env = TestEnv::new();
+        let roles = env.named_addresses(&["owner", "auditor", "user"]);
+        assert_eq!(roles.len(), 3);
+        assert_ne!(roles["owner"], roles["auditor"]);
+        assert_ne!(roles["auditor"], roles["user"]);
+    }
+
+    #[test]
+    fn named_addresses_assigns_addresses_in_role_order() {
+        let expected = TestEnv::with_seed(42).addresses(2);
+        let roles = TestEnv::with_seed(42).named_addresses(&["owner", "auditor"]);
+        assert_eq!(roles["owner"], expected[0]);
+        assert_eq!(roles["auditor"], expected[1]);
+    }
+
+    #[test]
+    fn named_addresses_iterates_in_name_order() {
+        let env = TestEnv::with_seed(42);
+        let roles = env.named_addresses(&["zebra", "apple", "monkey"]);
+        let names: Vec<&str> = roles.keys().map(String::as_str).collect();
+        assert_eq!(names, vec!["apple", "monkey", "zebra"]);
+    }
+
+    #[test]
+    fn named_addresses_with_no_roles_is_empty() {
+        assert!(TestEnv::new().named_addresses(&[]).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate role name")]
+    fn named_addresses_panics_on_repeated_names() {
+        TestEnv::new().named_addresses(&["owner", "user", "owner"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "blank role name")]
+    fn named_addresses_panics_on_blank_names() {
+        TestEnv::new().named_addresses(&["owner", "", "user"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "blank role name")]
+    fn named_addresses_panics_on_whitespace_only_names() {
+        TestEnv::new().named_addresses(&["owner", "   "]);
+    }
+
+    #[test]
+    fn named_addresses_rejects_bad_names_before_generating_any_address() {
+        let env = TestEnv::with_seed(42);
+        let message = crate::testing::catch_panic(|| {
+            env.named_addresses(&["owner", "owner"]);
+        });
+        assert!(message.contains("duplicate role name"), "got {message:?}");
+        // No address was issued by the rejected call, so the next one is the
+        // first address of a freshly built environment with the same seed.
+        assert_eq!(env.address(), TestEnv::with_seed(42).address());
     }
 
     // --- clone_config ----------------------------------------------------
