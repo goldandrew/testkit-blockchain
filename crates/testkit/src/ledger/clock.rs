@@ -51,6 +51,20 @@ const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 60 * SECS_PER_MINUTE;
 const SECS_PER_DAY: u64 = 24 * SECS_PER_HOUR;
 
+/// How [`TestEnv::at_sequence`] sets the timestamp alongside the sequence
+/// number it overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceTimestamp {
+    /// Keep the current timestamp, so only the sequence number changes.
+    /// Time-based state inside the scope sees the same clock as outside it.
+    Keep,
+    /// Move the timestamp by the sequence difference times
+    /// [`TestEnv::ledger_close_interval`], the same mapping
+    /// [`TestEnv::advance_ledgers`] uses. The move is forward for a later
+    /// sequence and backward for an earlier one.
+    FollowSequence,
+}
+
 impl TestEnv {
     /// Configure how many seconds each ledger takes to close in this
     /// environment, returning the environment so fixtures can chain it onto
@@ -497,6 +511,72 @@ impl TestEnv {
     pub fn at<T>(&self, timestamp: u64, f: impl FnOnce() -> T) -> T {
         let original = self.env().ledger().get();
         self.env().ledger().set_timestamp(timestamp);
+        let result = panic::catch_unwind(AssertUnwindSafe(f));
+        self.env().ledger().set(original);
+        match result {
+            Ok(value) => value,
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    }
+
+    /// Run `f` with the ledger sequence number set to `sequence`, then
+    /// restore the whole ledger to what it was before — even if `f` panics.
+    ///
+    /// `timestamp` decides how the clock moves with the sequence inside the
+    /// scope: [`SequenceTimestamp::Keep`] leaves the timestamp alone, and
+    /// [`SequenceTimestamp::FollowSequence`] applies the same mapping as
+    /// [`TestEnv::advance_ledgers`]. Nested scopes unwind in order, so each
+    /// level restores the ledger it saw on entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::Misuse`] if `FollowSequence` would move
+    /// the timestamp outside the `u64` unix-time range. The ledger is left
+    /// unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    /// use soroban_testkit::ledger::SequenceTimestamp;
+    ///
+    /// let env = TestEnv::new();
+    /// let (sequence, now) = (env.sequence(), env.now());
+    /// let observed = env.at_sequence(sequence + 100, SequenceTimestamp::Keep, || env.sequence());
+    /// assert_eq!(observed, sequence + 100);
+    /// assert_eq!(env.sequence(), sequence);
+    /// assert_eq!(env.now(), now);
+    /// ```
+    pub fn at_sequence<T>(
+        &self,
+        sequence: u32,
+        timestamp: SequenceTimestamp,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let original = self.env().ledger().get();
+        let target_timestamp = match timestamp {
+            SequenceTimestamp::Keep => original.timestamp,
+            SequenceTimestamp::FollowSequence => {
+                let interval = i128::from(self.ledger_close_interval());
+                let ledger_delta = i128::from(sequence) - i128::from(original.sequence_number);
+                let target = i128::from(original.timestamp) + ledger_delta * interval;
+                match u64::try_from(target) {
+                    Ok(target) => target,
+                    Err(_) => panic!(
+                        "{}",
+                        TestkitError::Misuse(format!(
+                            "at_sequence({sequence}) would move the timestamp from {} to {target} \
+                             seconds, which is outside the u64 unix-time range; use \
+                             SequenceTimestamp::Keep or a sequence closer to the current one",
+                            original.timestamp
+                        ))
+                    ),
+                }
+            }
+        };
+
+        self.env().ledger().set_sequence_number(sequence);
+        self.env().ledger().set_timestamp(target_timestamp);
         let result = panic::catch_unwind(AssertUnwindSafe(f));
         self.env().ledger().set(original);
         match result {
@@ -1088,6 +1168,125 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| env.advance_days(u64::MAX)));
         assert!(result.is_err());
         assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    // --- at_sequence: scoped sequence override ----------------------------
+
+    #[test]
+    fn at_sequence_returns_the_closure_value_and_restores_the_whole_ledger_when_it_succeeds() {
+        let env = TestEnv::new();
+        let before = env.env().ledger().get();
+        let target = before.sequence_number + 100;
+
+        let seen = env.at_sequence(target, SequenceTimestamp::Keep, || env.sequence());
+
+        assert_eq!(seen, target);
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    #[test]
+    fn at_sequence_keep_policy_leaves_the_timestamp_unchanged_inside_the_scope() {
+        let env = TestEnv::new();
+        env.advance(Duration::from_secs(1_000));
+        let (now, sequence) = (env.now(), env.sequence());
+
+        let seen = env.at_sequence(sequence + 500, SequenceTimestamp::Keep, || env.now());
+
+        assert_eq!(seen, now);
+        assert_eq!(env.now(), now);
+    }
+
+    #[test]
+    fn at_sequence_follow_policy_moves_the_timestamp_forward_for_a_later_sequence() {
+        let env = TestEnv::new().with_ledger_close_interval(2);
+        env.advance_ledgers(10);
+        let (now, sequence) = (env.now(), env.sequence());
+
+        let seen = env.at_sequence(sequence + 25, SequenceTimestamp::FollowSequence, || {
+            (env.now(), env.sequence())
+        });
+
+        assert_eq!(seen, (now + 50, sequence + 25));
+        assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    #[test]
+    fn at_sequence_follow_policy_moves_the_timestamp_backward_for_an_earlier_sequence() {
+        let env = TestEnv::new().with_ledger_close_interval(2);
+        env.advance_ledgers(10);
+        let (now, sequence) = (env.now(), env.sequence());
+
+        let seen = env.at_sequence(sequence - 4, SequenceTimestamp::FollowSequence, || {
+            (env.now(), env.sequence())
+        });
+
+        assert_eq!(seen, (now - 8, sequence - 4));
+        assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    #[test]
+    fn at_sequence_restores_the_clock_when_the_closure_panics() {
+        let env = TestEnv::new();
+        let before = env.env().ledger().get();
+        let target = before.sequence_number + 9;
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.at_sequence(target, SequenceTimestamp::Keep, || panic!("boom"));
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    // Regression guard: the inner scope must restore the outer scope's
+    // sequence, not the original one, when the inner closure unwinds.
+    #[test]
+    fn at_sequence_nested_scopes_restore_each_level_when_the_inner_closure_unwinds() {
+        let env = TestEnv::new();
+        let before = env.env().ledger().get();
+        let outer = before.sequence_number + 10;
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.at_sequence(outer, SequenceTimestamp::Keep, || {
+                let inner = panic::catch_unwind(AssertUnwindSafe(|| {
+                    env.at_sequence(outer + 50, SequenceTimestamp::Keep, || panic!("inner"));
+                }));
+                assert!(inner.is_err());
+                assert_eq!(
+                    env.sequence(),
+                    outer,
+                    "inner scope must restore the outer scope's sequence"
+                );
+            });
+        }));
+
+        assert!(result.is_ok());
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    #[test]
+    #[should_panic(expected = "at_sequence(0) would move the timestamp")]
+    fn at_sequence_follow_policy_rejects_a_timestamp_before_the_unix_epoch() {
+        let env = TestEnv::new();
+        env.advance_ledgers(1);
+        soroban_sdk::testutils::Ledger::set_timestamp(&env.env().ledger(), 0);
+
+        env.at_sequence(0, SequenceTimestamp::FollowSequence, || ());
+    }
+
+    #[test]
+    fn at_sequence_follow_policy_leaves_the_ledger_unchanged_when_it_rejects_the_move() {
+        let env = TestEnv::new();
+        env.advance_ledgers(1);
+        soroban_sdk::testutils::Ledger::set_timestamp(&env.env().ledger(), 0);
+        let before = env.env().ledger().get();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.at_sequence(0, SequenceTimestamp::FollowSequence, || ());
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(env.env().ledger().get(), before);
     }
 
     // --- property tests: timestamp vs. sequence ---------------------------
