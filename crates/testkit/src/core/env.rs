@@ -80,6 +80,46 @@ impl TestEnv {
         }
     }
 
+    /// Wrap a preconfigured SDK environment in a `TestEnv`, with an explicit
+    /// generator seed.
+    ///
+    /// Use this when a test needs a custom SDK ledger setup before testkit
+    /// helpers run. The wrapper does not copy `env`: it holds another handle
+    /// to the same underlying host. Contracts registered, ledger settings
+    /// changed, and storage written before wrapping are therefore visible
+    /// through the wrapper, and changes made through the wrapper (for example
+    /// [`TestEnv::advance_ledgers`]) are visible through `env` too.
+    ///
+    /// The wrapper has no ledger close interval override, so it follows the
+    /// crate default (see [`TestEnv::with_ledger_close_interval`]).
+    ///
+    /// [`TestEnv::reset`] detaches the wrapper from the shared host by giving
+    /// it a fresh environment. It does not change `env`: the supplied host
+    /// keeps whatever state it had when the reset happened.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_sdk::testutils::{EnvTestConfig, Ledger};
+    /// use soroban_sdk::Env;
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let sdk_env = Env::new_with_config(EnvTestConfig {
+    ///     capture_snapshot_at_drop: false,
+    /// });
+    /// sdk_env.ledger().set_sequence_number(5_000);
+    ///
+    /// let wrapped = TestEnv::from_env(&sdk_env, 42);
+    /// assert_eq!(wrapped.sequence(), 5_000);
+    /// ```
+    pub fn from_env(env: &Env, seed: u64) -> Self {
+        Self {
+            env: env.clone(),
+            seed,
+            close_interval_secs: None,
+        }
+    }
+
     /// Create a new, isolated environment that carries this one's
     /// configuration but none of its state.
     ///
@@ -317,6 +357,7 @@ fn random_seed() -> u64 {
 mod tests {
     use super::*;
     use soroban_sdk::testutils::Ledger;
+    use vault::{Vault, VaultClient};
 
     #[test]
     fn new_twice_produces_independent_environments() {
@@ -335,6 +376,66 @@ mod tests {
         let b = TestEnv::with_seed(42);
         assert_eq!(a.seed(), b.seed());
         assert_eq!(a.address(), b.address());
+    }
+
+    // --- from_env ------------------------------------------------------------
+
+    fn sdk_env_without_snapshots() -> Env {
+        Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
+            capture_snapshot_at_drop: false,
+        })
+    }
+
+    #[test]
+    fn from_env_carries_the_supplied_seed() {
+        let wrapped = TestEnv::from_env(&sdk_env_without_snapshots(), 42);
+        assert_eq!(wrapped.seed(), 42);
+    }
+
+    #[test]
+    fn from_env_keeps_ledger_settings_made_before_wrapping() {
+        let sdk_env = sdk_env_without_snapshots();
+        sdk_env.ledger().set_sequence_number(5_000);
+        let wrapped = TestEnv::from_env(&sdk_env, 42);
+        assert_eq!(wrapped.sequence(), 5_000);
+    }
+
+    #[test]
+    fn from_env_exposes_a_vault_registered_before_wrapping() {
+        use soroban_sdk::testutils::Address as _;
+
+        let sdk_env = sdk_env_without_snapshots();
+        let vault_id = sdk_env.register(Vault, ());
+        let owner = Address::generate(&sdk_env);
+        VaultClient::new(&sdk_env, &vault_id).initialize(&owner);
+        VaultClient::new(&sdk_env, &vault_id).deposit(&250);
+
+        let wrapped = TestEnv::from_env(&sdk_env, 42);
+        assert_eq!(VaultClient::new(wrapped.env(), &vault_id).balance(), 250);
+    }
+
+    #[test]
+    fn from_env_shares_ledger_state_with_the_supplied_environment() {
+        let sdk_env = sdk_env_without_snapshots();
+        let wrapped = TestEnv::from_env(&sdk_env, 42);
+        wrapped.advance_ledgers(10);
+        assert_eq!(sdk_env.ledger().sequence(), wrapped.sequence());
+    }
+
+    #[test]
+    fn from_env_reset_detaches_without_mutating_the_supplied_host() {
+        let sdk_env = sdk_env_without_snapshots();
+        let mut wrapped = TestEnv::from_env(&sdk_env, 42);
+        wrapped.advance_ledgers(10);
+        let shared_sequence = sdk_env.ledger().sequence();
+
+        wrapped.reset();
+        assert_eq!(sdk_env.ledger().sequence(), shared_sequence);
+        assert_eq!(wrapped.sequence(), TestEnv::with_seed(42).sequence());
+
+        // Advancing the detached wrapper no longer reaches the supplied host.
+        wrapped.advance_ledgers(5);
+        assert_eq!(sdk_env.ledger().sequence(), shared_sequence);
     }
 
     #[test]
