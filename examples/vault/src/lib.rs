@@ -25,6 +25,11 @@ pub enum VaultError {
     InsufficientBalance = 2,
     /// A checked deposit would push the balance past `i128::MAX`.
     Overflow = 3,
+    /// The amount was negative. Checked deposits and withdrawals reject these
+    /// before the balance is touched.
+    InvalidAmount = 3,
+    /// The vault has already been initialized.
+    AlreadyInitialized = 3,
 }
 
 /// Emitted whenever `deposit` or `deposit_checked` credits the vault.
@@ -39,14 +44,29 @@ pub struct Withdrawn {
     pub amount: i128,
 }
 
+/// Rejects negative amounts on the checked entry points. A negative deposit or
+/// withdrawal would reverse the operation (withdrawing `-3` raises a balance
+/// of `10` to `13`), so it must never reach the balance update.
+fn require_non_negative(amount: i128) -> Result<(), VaultError> {
+    if amount < 0 {
+        Err(VaultError::InvalidAmount)
+    } else {
+        Ok(())
+    }
+}
+
 #[contract]
 pub struct Vault;
 
 #[contractimpl]
 impl Vault {
-    pub fn initialize(env: Env, owner: Address) {
+    pub fn initialize(env: Env, owner: Address) -> Result<(), VaultError> {
+        if env.storage().instance().has(&DataKey::Owner) {
+            return Err(VaultError::AlreadyInitialized);
+        }
         env.storage().instance().set(&DataKey::Owner, &owner);
         env.storage().instance().set(&DataKey::Balance, &0i128);
+        Ok(())
     }
 
     pub fn owner(env: Env) -> Result<Address, VaultError> {
@@ -95,6 +115,8 @@ impl Vault {
         env.storage().instance().set(&DataKey::Balance, &updated);
         Deposited { amount }.publish(&env);
         Ok(())
+        require_non_negative(amount)?;
+        Self::deposit(env, amount)
     }
 
     /// Deliberately missing the owner auth check: any caller can drain the
@@ -125,6 +147,7 @@ impl Vault {
             .get(&DataKey::Owner)
             .ok_or(VaultError::NotInitialized)?;
         owner.require_auth();
+        require_non_negative(amount)?;
         Self::withdraw(env, amount)
     }
 
