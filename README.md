@@ -55,8 +55,7 @@ impl Escrow {
 # fn main() {
 let env = TestEnv::new();
 let token = env.token();
-let [buyer, seller]: [soroban_sdk::Address; 2] =
-    env.addresses(2).try_into().unwrap();
+let [buyer, seller] = env.address_array();
 // `mint` takes whole tokens and scales by 10^decimals (7 for a SAC);
 // `mint_raw` takes base units (stroops) as-is. Both lines below fund
 // the buyer with 100 tokens = 1_000_000_000 base units.
@@ -94,6 +93,33 @@ Conservation {
 .assert_holds();
 # }
 ```
+
+### SDK snapshots for a diagnostic run
+
+Normal `TestEnv::new()`, `TestEnv::default()` and `TestEnv::with_seed(..)`
+disable SDK snapshot capture. Opt in for one environment with explicit SDK
+configuration:
+
+```rust
+use soroban_sdk::testutils::EnvTestConfig;
+use soroban_testkit::core::TestEnv;
+
+let env = TestEnv::with_config(EnvTestConfig {
+    capture_snapshot_at_drop: true,
+});
+let token = env.token();
+token.mint_raw(&env.address(), 1);
+```
+
+In a named test, the SDK writes nonempty environments under `test_snapshots/`
+relative to the process working directory when their last handle is dropped.
+Use `with_seed_and_config(seed, config)` when the diagnostic also needs a fixed
+seed. Both `reset()` and `clone_config()` retain the chosen setting; resetting
+can capture the discarded environment as well.
+
+For fixed role fixtures, `let [owner, signer, recipient] = env.address_array();`
+infers the array size without vector indexing or conversion. An inferred
+`[soroban_sdk::Address; 0]` array is also supported and consumes no addresses.
 
 ### Modeling nested authorization
 

@@ -82,6 +82,11 @@ impl TestkitError {
     /// Returns the original detail exactly as stored, including Unicode and
     /// line breaks, without the variant-specific prefix that appears in the
     /// [`Display`](std::fmt::Display) output.
+    /// Returns the message exactly as it was stored, including Unicode and
+    /// line breaks, without the variant-specific prefix that
+    /// [`Display`](std::fmt::Display) adds. Use it when a custom reporter needs
+    /// the original message rather than the rendered one. The variant code and
+    /// the `Display` output are unchanged.
     ///
     /// # Example
     ///
@@ -97,6 +102,16 @@ impl TestkitError {
             TestkitError::AssertionFailed(detail) => detail,
             TestkitError::DecodeFailed(detail) => detail,
             TestkitError::Misuse(detail) => detail,
+    /// assert_eq!(
+    ///     err.to_string(),
+    ///     "misuse of testkit API: events were never captured"
+    /// );
+    /// ```
+    pub fn detail(&self) -> &str {
+        match self {
+            TestkitError::AssertionFailed(detail)
+            | TestkitError::DecodeFailed(detail)
+            | TestkitError::Misuse(detail) => detail.as_str(),
         }
     }
 }
@@ -214,6 +229,14 @@ mod tests {
         let err = TestkitError::AssertionFailed(detail_text.into());
         assert_eq!(err.detail(), detail_text);
         assert!(!err.to_string().contains(detail_text));
+    // --- detail ----------------------------------------------------------
+
+    #[test]
+    fn detail_returns_the_stored_text_without_the_prefix() {
+        let text = "expected balance of `alice` to be 100, found 90";
+        let err = TestkitError::AssertionFailed(text.into());
+        assert_eq!(err.detail(), text);
+        assert!(err.to_string().starts_with("assertion failed: "));
     }
 
     #[test]
@@ -239,5 +262,21 @@ mod tests {
         for (err, expected_detail) in &cases {
             assert_eq!(err.detail(), *expected_detail);
         }
+        let text = "line one\nline two\nприём данных";
+        assert_eq!(TestkitError::Misuse(text.into()).detail(), text);
+    }
+
+    #[test]
+    fn detail_is_the_payload_of_every_variant() {
+        assert_eq!(TestkitError::AssertionFailed("a".into()).detail(), "a");
+        assert_eq!(TestkitError::DecodeFailed("d".into()).detail(), "d");
+        assert_eq!(TestkitError::Misuse("m".into()).detail(), "m");
+    }
+
+    #[test]
+    fn detail_of_an_empty_message_is_empty_and_display_is_unchanged() {
+        let err = TestkitError::DecodeFailed(String::new());
+        assert_eq!(err.detail(), "");
+        assert_eq!(err.to_string(), "failed to decode value: ");
     }
 }
