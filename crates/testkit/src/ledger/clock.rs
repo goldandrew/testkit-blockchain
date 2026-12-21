@@ -51,6 +51,20 @@ const SECS_PER_MINUTE: u64 = 60;
 const SECS_PER_HOUR: u64 = 60 * SECS_PER_MINUTE;
 const SECS_PER_DAY: u64 = 24 * SECS_PER_HOUR;
 
+/// How [`TestEnv::at_sequence`] sets the timestamp alongside the sequence
+/// number it overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceTimestamp {
+    /// Keep the current timestamp, so only the sequence number changes.
+    /// Time-based state inside the scope sees the same clock as outside it.
+    Keep,
+    /// Move the timestamp by the sequence difference times
+    /// [`TestEnv::ledger_close_interval`], the same mapping
+    /// [`TestEnv::advance_ledgers`] uses. The move is forward for a later
+    /// sequence and backward for an earlier one.
+    FollowSequence,
+}
+
 impl TestEnv {
     /// Configure how many seconds each ledger takes to close in this
     /// environment, returning the environment so fixtures can chain it onto
@@ -502,6 +516,104 @@ impl TestEnv {
         match result {
             Ok(value) => value,
             Err(payload) => panic::resume_unwind(payload),
+        }
+    }
+
+    /// Run `f` with the ledger sequence number set to `sequence`, then
+    /// restore the whole ledger to what it was before — even if `f` panics.
+    ///
+    /// `timestamp` decides how the clock moves with the sequence inside the
+    /// scope: [`SequenceTimestamp::Keep`] leaves the timestamp alone, and
+    /// [`SequenceTimestamp::FollowSequence`] applies the same mapping as
+    /// [`TestEnv::advance_ledgers`]. Nested scopes unwind in order, so each
+    /// level restores the ledger it saw on entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::Misuse`] if `FollowSequence` would move
+    /// the timestamp outside the `u64` unix-time range. The ledger is left
+    /// unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    /// use soroban_testkit::ledger::SequenceTimestamp;
+    ///
+    /// let env = TestEnv::new();
+    /// let (sequence, now) = (env.sequence(), env.now());
+    /// let observed = env.at_sequence(sequence + 100, SequenceTimestamp::Keep, || env.sequence());
+    /// assert_eq!(observed, sequence + 100);
+    /// assert_eq!(env.sequence(), sequence);
+    /// assert_eq!(env.now(), now);
+    /// ```
+    pub fn at_sequence<T>(
+        &self,
+        sequence: u32,
+        timestamp: SequenceTimestamp,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let original = self.env().ledger().get();
+        let target_timestamp = match timestamp {
+            SequenceTimestamp::Keep => original.timestamp,
+            SequenceTimestamp::FollowSequence => {
+                let interval = i128::from(self.ledger_close_interval());
+                let ledger_delta = i128::from(sequence) - i128::from(original.sequence_number);
+                let target = i128::from(original.timestamp) + ledger_delta * interval;
+                match u64::try_from(target) {
+                    Ok(target) => target,
+                    Err(_) => panic!(
+                        "{}",
+                        TestkitError::Misuse(format!(
+                            "at_sequence({sequence}) would move the timestamp from {} to {target} \
+                             seconds, which is outside the u64 unix-time range; use \
+                             SequenceTimestamp::Keep or a sequence closer to the current one",
+                            original.timestamp
+                        ))
+                    ),
+                }
+            }
+        };
+
+        self.env().ledger().set_sequence_number(sequence);
+        self.env().ledger().set_timestamp(target_timestamp);
+        let result = panic::catch_unwind(AssertUnwindSafe(f));
+        self.env().ledger().set(original);
+        match result {
+            Ok(value) => value,
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    }
+
+    /// Call `f` `count` times, advancing the ledger by `interval` ledgers
+    /// before each call. `f` receives the number of ledgers elapsed since
+    /// this method was called, so the first call sees `interval`, the second
+    /// `2 * interval`, and so on. A `count` of `0` does nothing.
+    ///
+    /// Use this for recurring work such as a periodic settlement, where each
+    /// step must see the ledger a fixed number of ledgers after the last.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::Misuse`] if an advance overflows ledger
+    /// arithmetic (see [`TestEnv::advance_ledgers`]). The callback for that
+    /// iteration is not called; callbacks for earlier iterations already ran.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// let mut offsets = Vec::new();
+    /// env.every_n_ledgers(3, 4, |offset| offsets.push(offset));
+    /// assert_eq!(offsets, vec![4, 8, 12]);
+    /// ```
+    pub fn every_n_ledgers(&self, count: u32, interval: u32, mut f: impl FnMut(u32)) {
+        let start = self.sequence();
+        for _ in 0..count {
+            self.advance_ledgers(interval);
+            f(self.sequence().saturating_sub(start));
         }
     }
 
@@ -1088,6 +1200,220 @@ mod tests {
         let result = panic::catch_unwind(AssertUnwindSafe(|| env.advance_days(u64::MAX)));
         assert!(result.is_err());
         assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    // --- at_sequence: scoped sequence override ----------------------------
+
+    #[test]
+    fn at_sequence_returns_the_closure_value_and_restores_the_whole_ledger_when_it_succeeds() {
+        let env = TestEnv::new();
+        let before = env.env().ledger().get();
+        let target = before.sequence_number + 100;
+
+        let seen = env.at_sequence(target, SequenceTimestamp::Keep, || env.sequence());
+
+        assert_eq!(seen, target);
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    #[test]
+    fn at_sequence_keep_policy_leaves_the_timestamp_unchanged_inside_the_scope() {
+        let env = TestEnv::new();
+        env.advance(Duration::from_secs(1_000));
+        let (now, sequence) = (env.now(), env.sequence());
+
+        let seen = env.at_sequence(sequence + 500, SequenceTimestamp::Keep, || env.now());
+
+        assert_eq!(seen, now);
+        assert_eq!(env.now(), now);
+    }
+
+    #[test]
+    fn at_sequence_follow_policy_moves_the_timestamp_forward_for_a_later_sequence() {
+        let env = TestEnv::new().with_ledger_close_interval(2);
+        env.advance_ledgers(10);
+        let (now, sequence) = (env.now(), env.sequence());
+
+        let seen = env.at_sequence(sequence + 25, SequenceTimestamp::FollowSequence, || {
+            (env.now(), env.sequence())
+        });
+
+        assert_eq!(seen, (now + 50, sequence + 25));
+        assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    #[test]
+    fn at_sequence_follow_policy_moves_the_timestamp_backward_for_an_earlier_sequence() {
+        let env = TestEnv::new().with_ledger_close_interval(2);
+        env.advance_ledgers(10);
+        let (now, sequence) = (env.now(), env.sequence());
+
+        let seen = env.at_sequence(sequence - 4, SequenceTimestamp::FollowSequence, || {
+            (env.now(), env.sequence())
+        });
+
+        assert_eq!(seen, (now - 8, sequence - 4));
+        assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    #[test]
+    fn at_sequence_restores_the_clock_when_the_closure_panics() {
+        let env = TestEnv::new();
+        let before = env.env().ledger().get();
+        let target = before.sequence_number + 9;
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.at_sequence(target, SequenceTimestamp::Keep, || panic!("boom"));
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    // Regression guard: the inner scope must restore the outer scope's
+    // sequence, not the original one, when the inner closure unwinds.
+    #[test]
+    fn at_sequence_nested_scopes_restore_each_level_when_the_inner_closure_unwinds() {
+        let env = TestEnv::new();
+        let before = env.env().ledger().get();
+        let outer = before.sequence_number + 10;
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.at_sequence(outer, SequenceTimestamp::Keep, || {
+                let inner = panic::catch_unwind(AssertUnwindSafe(|| {
+                    env.at_sequence(outer + 50, SequenceTimestamp::Keep, || panic!("inner"));
+                }));
+                assert!(inner.is_err());
+                assert_eq!(
+                    env.sequence(),
+                    outer,
+                    "inner scope must restore the outer scope's sequence"
+                );
+            });
+        }));
+
+        assert!(result.is_ok());
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    #[test]
+    #[should_panic(expected = "at_sequence(0) would move the timestamp")]
+    fn at_sequence_follow_policy_rejects_a_timestamp_before_the_unix_epoch() {
+        let env = TestEnv::new();
+        env.advance_ledgers(1);
+        soroban_sdk::testutils::Ledger::set_timestamp(&env.env().ledger(), 0);
+
+        env.at_sequence(0, SequenceTimestamp::FollowSequence, || ());
+    }
+
+    #[test]
+    fn at_sequence_follow_policy_leaves_the_ledger_unchanged_when_it_rejects_the_move() {
+        let env = TestEnv::new();
+        env.advance_ledgers(1);
+        soroban_sdk::testutils::Ledger::set_timestamp(&env.env().ledger(), 0);
+        let before = env.env().ledger().get();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.at_sequence(0, SequenceTimestamp::FollowSequence, || ());
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(env.env().ledger().get(), before);
+    }
+
+    // --- every_n_ledgers: recurring callbacks ----------------------------
+
+    #[test]
+    fn every_n_ledgers_passes_cumulative_offsets_when_three_calls_are_spaced_by_four() {
+        let env = TestEnv::new();
+        env.advance_ledgers(7);
+        let (now, sequence) = (env.now(), env.sequence());
+        let mut offsets: Vec<u32> = Vec::new();
+
+        env.every_n_ledgers(3, 4, |offset| offsets.push(offset));
+
+        assert_eq!(offsets, vec![4, 8, 12]);
+        assert_eq!(env.sequence(), sequence + 12);
+        assert_eq!(env.now(), now + 12 * LEDGER_CLOSE_TIME_SECS);
+    }
+
+    #[test]
+    fn every_n_ledgers_with_zero_count_does_nothing_and_never_calls_back() {
+        let env = TestEnv::new();
+        let (now, sequence) = (env.now(), env.sequence());
+        let mut calls = 0;
+
+        env.every_n_ledgers(0, 4, |_| calls += 1);
+
+        assert_eq!(calls, 0);
+        assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    #[test]
+    fn every_n_ledgers_skips_the_callback_for_an_iteration_whose_advance_overflows() {
+        let env = TestEnv::new();
+        let room = u32::MAX - env.sequence();
+        env.advance_ledgers(room - 5);
+        let mut offsets: Vec<u32> = Vec::new();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.every_n_ledgers(2, 4, |offset| offsets.push(offset));
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(offsets, vec![4]);
+    }
+
+    // --- ordinary advances keep non-clock ledger fields ----------------
+
+    /// Asserts that `after` matches `before` in every field except the two
+    /// clock fields, `timestamp` and `sequence_number`, which may have moved.
+    fn assert_only_clock_fields_moved(
+        before: &soroban_sdk::testutils::LedgerInfo,
+        after: &soroban_sdk::testutils::LedgerInfo,
+        operation: &str,
+    ) {
+        let expected = soroban_sdk::testutils::LedgerInfo {
+            timestamp: after.timestamp,
+            sequence_number: after.sequence_number,
+            ..before.clone()
+        };
+        assert_eq!(
+            *after, expected,
+            "non-clock ledger field changed during {operation}"
+        );
+    }
+
+    #[test]
+    fn ordinary_advances_leave_every_non_clock_field_untouched_when_the_close_interval_is_custom() {
+        let env = TestEnv::new().with_ledger_close_interval(3);
+        let mut distinctive = env.env().ledger().get();
+        distinctive.protocol_version += 1;
+        distinctive.network_id = [0xAB; 32];
+        distinctive.base_reserve = 4_321;
+        distinctive.min_temp_entry_ttl = 111;
+        distinctive.min_persistent_entry_ttl = 222;
+        distinctive.max_entry_ttl = 333;
+        env.env().ledger().set(distinctive);
+        let before = env.env().ledger().get();
+
+        let (now, sequence) = (env.now(), env.sequence());
+        env.advance(Duration::from_secs(60));
+        assert_only_clock_fields_moved(&before, &env.env().ledger().get(), "advance");
+        assert_eq!(env.now(), now + 60);
+        assert_eq!(env.sequence(), sequence + 20);
+
+        let (now, sequence) = (env.now(), env.sequence());
+        env.advance_ledgers(4);
+        assert_only_clock_fields_moved(&before, &env.env().ledger().get(), "advance_ledgers");
+        assert_eq!(env.now(), now + 12);
+        assert_eq!(env.sequence(), sequence + 4);
+
+        let (now, sequence) = (env.now(), env.sequence());
+        env.warp_to(now + 120);
+        assert_only_clock_fields_moved(&before, &env.env().ledger().get(), "warp_to");
+        assert_eq!(env.now(), now + 120);
+        assert_eq!(env.sequence(), sequence + 40);
     }
 
     // --- property tests: timestamp vs. sequence ---------------------------

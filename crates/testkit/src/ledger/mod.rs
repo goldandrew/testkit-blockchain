@@ -20,4 +20,4 @@
 
 mod clock;
 
-pub use clock::LEDGER_CLOSE_TIME_SECS;
+pub use clock::{SequenceTimestamp, LEDGER_CLOSE_TIME_SECS};

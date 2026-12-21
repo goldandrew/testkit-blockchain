@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, EnvTestConfig};
 use soroban_sdk::{Address, Env};
 
 use crate::core::TestkitError;
@@ -28,6 +28,8 @@ use crate::core::TestkitError;
 /// ```
 pub struct TestEnv {
     env: Env,
+    // Retained so reset and clone_config preserve diagnostic snapshot settings.
+    config: EnvTestConfig,
     // Consumed by the `money` module's seeded generators (Module 3).
     #[allow(dead_code)]
     seed: u64,
@@ -73,8 +75,59 @@ impl TestEnv {
     /// assert_eq!(a.address(), b.address());
     /// ```
     pub fn with_seed(seed: u64) -> Self {
+        Self::with_seed_and_config(
+            seed,
+            EnvTestConfig {
+                capture_snapshot_at_drop: false,
+            },
+        )
+    }
+
+    /// Create an environment with explicit SDK test configuration.
+    ///
+    /// Snapshot capture stays disabled for `new`, `default` and `with_seed`.
+    /// Opting in writes SDK snapshots under `test_snapshots/` when the last
+    /// handle to a nonempty environment is dropped in a named test thread.
+    /// Both `reset` and `clone_config` preserve the chosen configuration.
+    /// Resetting an opted-in environment can also capture its discarded state.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_sdk::testutils::EnvTestConfig;
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::with_config(EnvTestConfig {
+    ///     capture_snapshot_at_drop: true,
+    /// });
+    /// // A nonempty environment in a named test can now produce an SDK snapshot.
+    /// let _address = env.address();
+    /// ```
+    pub fn with_config(config: EnvTestConfig) -> Self {
+        Self::with_seed_and_config(random_seed(), config)
+    }
+
+    /// Create an environment with a fixed seed and explicit SDK test configuration.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_sdk::testutils::EnvTestConfig;
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let mut env = TestEnv::with_seed_and_config(
+    ///     42,
+    ///     EnvTestConfig {
+    ///         capture_snapshot_at_drop: true,
+    ///     },
+    /// );
+    /// env.reset(); // Keeps both the seed and the snapshot setting.
+    /// assert_eq!(env.address(), TestEnv::with_seed(42).address());
+    /// ```
+    pub fn with_seed_and_config(seed: u64, config: EnvTestConfig) -> Self {
         Self {
-            env: Self::fresh_env(),
+            env: Self::fresh_env(config.clone()),
+            config,
             seed,
             close_interval_secs: None,
         }
@@ -130,7 +183,7 @@ impl TestEnv {
     /// |---|---|
     /// | the RNG seed ([`TestEnv::with_seed`]) | the ledger clock position (`now`, `sequence`) |
     /// | the ledger close interval, if one was set ([`TestEnv::with_ledger_close_interval`]) | deployed contracts and their storage |
-    /// | | addresses, clients, and any other value created from this environment |
+    /// | SDK snapshot capture configuration ([`TestEnv::with_config`]) | addresses, clients, and any other value created from this environment |
     /// | | ledger settings changed directly through [`TestEnv::env`] |
     ///
     /// An environment that never set a close interval stays that way: the
@@ -167,7 +220,8 @@ impl TestEnv {
     /// ```
     pub fn clone_config(&self) -> Self {
         Self {
-            env: Self::fresh_env(),
+            env: Self::fresh_env(self.config.clone()),
+            config: self.config.clone(),
             seed: self.seed,
             close_interval_secs: self.close_interval_secs,
         }
@@ -213,16 +267,14 @@ impl TestEnv {
     /// assert_eq!(env.ledger_close_interval(), 2);
     /// ```
     pub fn reset(&mut self) {
-        self.env = Self::fresh_env();
+        self.env = Self::fresh_env(self.config.clone());
     }
 
     /// Build the raw SDK environment every `TestEnv` starts from. Shared by
     /// construction, [`TestEnv::clone_config`] and [`TestEnv::reset`] so the
     /// three cannot drift apart.
-    fn fresh_env() -> Env {
-        Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
-            capture_snapshot_at_drop: false,
-        })
+    fn fresh_env(config: EnvTestConfig) -> Env {
+        Env::new_with_config(config)
     }
 
     /// Escape hatch to the underlying SDK environment, for calls this crate
@@ -286,6 +338,10 @@ impl TestEnv {
     ///
     /// Panics with a [`TestkitError::Misuse`] if a role name is blank (empty
     /// or whitespace only) or appears more than once.
+    /// Generate a fixed-size array of fresh addresses for role fixtures.
+    ///
+    /// The array length can be inferred from a destructuring pattern or type
+    /// annotation. An empty array does not advance address generation.
     ///
     /// # Example
     ///
@@ -315,6 +371,16 @@ impl TestEnv {
             .iter()
             .map(|&name| (name.to_string(), self.address()))
             .collect()
+    /// let [owner, signer, recipient] = env.address_array();
+    /// assert_ne!(owner, signer);
+    /// assert_ne!(owner, recipient);
+    /// assert_ne!(signer, recipient);
+    ///
+    /// let empty: [soroban_sdk::Address; 0] = env.address_array();
+    /// assert!(empty.is_empty());
+    /// ```
+    pub fn address_array<const N: usize>(&self) -> [Address; N] {
+        std::array::from_fn(|_| self.address())
     }
 
     /// The seed this environment was constructed with, for use by other
@@ -716,5 +782,136 @@ mod tests {
         env.advance_ledgers(5);
         assert_eq!(env.sequence(), before + 5);
         assert_ne!(env.address(), env.address());
+    }
+
+    #[test]
+    fn address_array_supports_destructuring_into_distinct_roles() {
+        let env = TestEnv::new();
+        let [owner, signer, recipient] = env.address_array();
+
+        assert_ne!(owner, signer);
+        assert_ne!(owner, recipient);
+        assert_ne!(signer, recipient);
+    }
+
+    #[test]
+    fn empty_address_array_infers_its_size_without_consuming_addresses() {
+        let env = TestEnv::with_seed(42);
+        let reference = TestEnv::with_seed(42);
+        let empty: [Address; 0] = env.address_array();
+
+        assert!(empty.is_empty());
+        assert_eq!(env.address(), reference.address());
+    }
+
+    // Run snapshot capture in a child test process: changing the parent's
+    // working directory would race unrelated tests running on other threads.
+    const SNAPSHOT_CASE_ENV: &str = "SOROBAN_TESTKIT_SNAPSHOT_TEST_CASE";
+
+    struct SnapshotDirectory(std::path::PathBuf);
+
+    impl Drop for SnapshotDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn snapshot_file_count(path: &std::path::Path) -> usize {
+        if !path.exists() {
+            return 0;
+        }
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    snapshot_file_count(&path)
+                } else if path.extension().is_some_and(|extension| extension == "json") {
+                    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    fn populate_snapshot(env: &TestEnv) {
+        let token = env.token();
+        token.mint_raw(&env.address(), 1);
+    }
+
+    #[test]
+    fn snapshot_capture_is_opt_in_and_preserved_by_reset_and_config_cloning() {
+        let cases = [
+            ("default", 0),
+            ("seeded-default", 0),
+            ("enabled", 1),
+            ("seeded-enabled", 1),
+            ("reset-default", 0),
+            ("reset-enabled", 2),
+            ("clone-default", 0),
+            ("clone-enabled", 2),
+        ];
+        for (case, expected_files) in cases {
+            let directory = SnapshotDirectory(std::env::temp_dir().join(format!(
+                "soroban-testkit-snapshots-{}-{}",
+                std::process::id(),
+                random_seed()
+            )));
+            std::fs::create_dir(&directory.0).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "core::env::tests::snapshot_capture_child",
+                    "--nocapture",
+                ])
+                .env(SNAPSHOT_CASE_ENV, case)
+                .current_dir(&directory.0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                snapshot_file_count(&directory.0.join("test_snapshots")),
+                expected_files,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_capture_child() {
+        let Ok(case) = std::env::var(SNAPSHOT_CASE_ENV) else {
+            return;
+        };
+        let capture_snapshot_at_drop = case.ends_with("enabled");
+        let config = EnvTestConfig {
+            capture_snapshot_at_drop,
+        };
+        let mut env = if case == "seeded-default" {
+            TestEnv::with_seed(42)
+        } else if case.starts_with("seeded") {
+            TestEnv::with_seed_and_config(42, config)
+        } else if capture_snapshot_at_drop {
+            TestEnv::with_config(config)
+        } else {
+            TestEnv::new()
+        };
+        populate_snapshot(&env);
+        if case.starts_with("reset") {
+            env.reset();
+            populate_snapshot(&env);
+        } else if case.starts_with("clone") {
+            let clone = env.clone_config();
+            populate_snapshot(&clone);
+        }
+        // All token/address handles have left scope; this drops the last SDK
+        // handle and triggers capture only for an opted-in environment.
+        drop(env);
     }
 }
