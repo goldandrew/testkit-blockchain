@@ -1364,6 +1364,58 @@ mod tests {
         assert_eq!(offsets, vec![4]);
     }
 
+    // --- ordinary advances keep non-clock ledger fields ----------------
+
+    /// Asserts that `after` matches `before` in every field except the two
+    /// clock fields, `timestamp` and `sequence_number`, which may have moved.
+    fn assert_only_clock_fields_moved(
+        before: &soroban_sdk::testutils::LedgerInfo,
+        after: &soroban_sdk::testutils::LedgerInfo,
+        operation: &str,
+    ) {
+        let expected = soroban_sdk::testutils::LedgerInfo {
+            timestamp: after.timestamp,
+            sequence_number: after.sequence_number,
+            ..before.clone()
+        };
+        assert_eq!(
+            *after, expected,
+            "non-clock ledger field changed during {operation}"
+        );
+    }
+
+    #[test]
+    fn ordinary_advances_leave_every_non_clock_field_untouched_when_the_close_interval_is_custom() {
+        let env = TestEnv::new().with_ledger_close_interval(3);
+        let mut distinctive = env.env().ledger().get();
+        distinctive.protocol_version += 1;
+        distinctive.network_id = [0xAB; 32];
+        distinctive.base_reserve = 4_321;
+        distinctive.min_temp_entry_ttl = 111;
+        distinctive.min_persistent_entry_ttl = 222;
+        distinctive.max_entry_ttl = 333;
+        env.env().ledger().set(distinctive);
+        let before = env.env().ledger().get();
+
+        let (now, sequence) = (env.now(), env.sequence());
+        env.advance(Duration::from_secs(60));
+        assert_only_clock_fields_moved(&before, &env.env().ledger().get(), "advance");
+        assert_eq!(env.now(), now + 60);
+        assert_eq!(env.sequence(), sequence + 20);
+
+        let (now, sequence) = (env.now(), env.sequence());
+        env.advance_ledgers(4);
+        assert_only_clock_fields_moved(&before, &env.env().ledger().get(), "advance_ledgers");
+        assert_eq!(env.now(), now + 12);
+        assert_eq!(env.sequence(), sequence + 4);
+
+        let (now, sequence) = (env.now(), env.sequence());
+        env.warp_to(now + 120);
+        assert_only_clock_fields_moved(&before, &env.env().ledger().get(), "warp_to");
+        assert_eq!(env.now(), now + 120);
+        assert_eq!(env.sequence(), sequence + 40);
+    }
+
     // --- property tests: timestamp vs. sequence ---------------------------
     //
     // These check relationships that must hold for *every* input rather than
