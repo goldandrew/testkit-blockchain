@@ -3,7 +3,7 @@
 
 use soroban_sdk::testutils::{Address as _, EnvTestConfig, Events as _, MockAuth, MockAuthInvoke};
 use soroban_sdk::{Address, Env, Event as _, IntoVal, Vec};
-use vault::{Deposited, Vault, VaultClient, Withdrawn};
+use vault::{DataKey, Deposited, Vault, VaultClient, VaultError, Withdrawn};
 
 fn setup() -> (Env, Address, Address) {
     // No drop snapshots: events are asserted explicitly in the tests.
@@ -14,6 +14,46 @@ fn setup() -> (Env, Address, Address) {
     let vault_id = env.register(Vault, ());
     VaultClient::new(&env, &vault_id).initialize(&owner);
     (env, owner, vault_id)
+}
+
+#[test]
+fn uninitialized_checked_calls_report_not_initialized_without_writing_state() {
+    let env = Env::new_with_config(EnvTestConfig {
+        capture_snapshot_at_drop: false,
+    });
+    let vault_id = env.register(Vault, ());
+    let client = VaultClient::new(&env, &vault_id);
+    let assert_uninitialized = || {
+        let state: (Option<Address>, Option<i128>) = env.as_contract(&vault_id, || {
+            (
+                env.storage().instance().get(&DataKey::Owner),
+                env.storage().instance().get(&DataKey::Balance),
+            )
+        });
+        assert_eq!(state, (None, None));
+        assert!(env.events().all().is_empty());
+    };
+
+    assert_uninitialized();
+    assert_eq!(client.try_owner(), Err(Ok(VaultError::NotInitialized)));
+    assert_uninitialized();
+    assert_eq!(client.try_balance(), Err(Ok(VaultError::NotInitialized)));
+    assert_uninitialized();
+    assert_eq!(
+        client.try_deposit_checked(&10),
+        Err(Ok(VaultError::NotInitialized))
+    );
+    assert_uninitialized();
+    assert_eq!(
+        client.try_withdraw_checked(&10),
+        Err(Ok(VaultError::NotInitialized))
+    );
+    assert_uninitialized();
+
+    let owner = Address::generate(&env);
+    client.initialize(&owner);
+    assert_eq!(client.owner(), owner);
+    assert_eq!(client.balance(), 0);
 }
 
 #[test]
