@@ -925,6 +925,44 @@ mod tests {
     }
 
     #[test]
+    fn revoking_one_spender_preserves_the_other_allowance_and_owner_balance() {
+        let env = TestEnv::new();
+        let token = env.token();
+        let owner = env.address();
+        let first_spender = env.address();
+        let second_spender = env.address();
+        let recipient = env.address();
+        token.mint_raw(&owner, 100);
+        let owner_before = token.balance(&owner);
+        let minted_before = token.total_tracked();
+        let token_address = token.address();
+        let client = TokenClient::new(env.env(), &token_address);
+
+        // Authorize every call so the rejected spend exercises the revoked
+        // allowance rather than failing because spender authorization is absent.
+        env.env().mock_all_auths();
+        client.approve(&owner, &first_spender, &30, &1_000);
+        client.approve(&owner, &second_spender, &60, &1_000);
+        assert_eq!(client.allowance(&owner, &first_spender), 30);
+        assert_eq!(client.allowance(&owner, &second_spender), 60);
+
+        client.approve(&owner, &first_spender, &0, &1_000);
+        assert_eq!(client.allowance(&owner, &first_spender), 0);
+        assert_eq!(client.allowance(&owner, &second_spender), 60);
+        assert_eq!(token.balance(&owner), owner_before);
+        assert_eq!(token.total_tracked(), minted_before);
+
+        assert!(client
+            .try_transfer_from(&first_spender, &owner, &recipient, &1)
+            .is_err());
+        assert_eq!(client.allowance(&owner, &first_spender), 0);
+        assert_eq!(client.allowance(&owner, &second_spender), 60);
+        assert_eq!(token.balance(&owner), owner_before);
+        token.assert_balance(&recipient, 0);
+        assert_eq!(token.total_tracked(), minted_before);
+    }
+
+    #[test]
     fn works_with_a_contract_that_transfers_burns_and_approves() {
         let env = TestEnv::new();
         let token = env.token();
