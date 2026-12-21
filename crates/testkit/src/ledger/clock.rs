@@ -585,6 +585,38 @@ impl TestEnv {
         }
     }
 
+    /// Call `f` `count` times, advancing the ledger by `interval` ledgers
+    /// before each call. `f` receives the number of ledgers elapsed since
+    /// this method was called, so the first call sees `interval`, the second
+    /// `2 * interval`, and so on. A `count` of `0` does nothing.
+    ///
+    /// Use this for recurring work such as a periodic settlement, where each
+    /// step must see the ledger a fixed number of ledgers after the last.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a [`TestkitError::Misuse`] if an advance overflows ledger
+    /// arithmetic (see [`TestEnv::advance_ledgers`]). The callback for that
+    /// iteration is not called; callbacks for earlier iterations already ran.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// let mut offsets = Vec::new();
+    /// env.every_n_ledgers(3, 4, |offset| offsets.push(offset));
+    /// assert_eq!(offsets, vec![4, 8, 12]);
+    /// ```
+    pub fn every_n_ledgers(&self, count: u32, interval: u32, mut f: impl FnMut(u32)) {
+        let start = self.sequence();
+        for _ in 0..count {
+            self.advance_ledgers(interval);
+            f(self.sequence().saturating_sub(start));
+        }
+    }
+
     /// Shared implementation of every seconds-based `advance*` helper: move
     /// the timestamp forward by `secs` and the sequence by the matching
     /// ledger count for this environment's close interval.
@@ -1287,6 +1319,49 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(env.env().ledger().get(), before);
+    }
+
+    // --- every_n_ledgers: recurring callbacks ----------------------------
+
+    #[test]
+    fn every_n_ledgers_passes_cumulative_offsets_when_three_calls_are_spaced_by_four() {
+        let env = TestEnv::new();
+        env.advance_ledgers(7);
+        let (now, sequence) = (env.now(), env.sequence());
+        let mut offsets: Vec<u32> = Vec::new();
+
+        env.every_n_ledgers(3, 4, |offset| offsets.push(offset));
+
+        assert_eq!(offsets, vec![4, 8, 12]);
+        assert_eq!(env.sequence(), sequence + 12);
+        assert_eq!(env.now(), now + 12 * LEDGER_CLOSE_TIME_SECS);
+    }
+
+    #[test]
+    fn every_n_ledgers_with_zero_count_does_nothing_and_never_calls_back() {
+        let env = TestEnv::new();
+        let (now, sequence) = (env.now(), env.sequence());
+        let mut calls = 0;
+
+        env.every_n_ledgers(0, 4, |_| calls += 1);
+
+        assert_eq!(calls, 0);
+        assert_eq!((env.now(), env.sequence()), (now, sequence));
+    }
+
+    #[test]
+    fn every_n_ledgers_skips_the_callback_for_an_iteration_whose_advance_overflows() {
+        let env = TestEnv::new();
+        let room = u32::MAX - env.sequence();
+        env.advance_ledgers(room - 5);
+        let mut offsets: Vec<u32> = Vec::new();
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            env.every_n_ledgers(2, 4, |offset| offsets.push(offset));
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(offsets, vec![4]);
     }
 
     // --- property tests: timestamp vs. sequence ---------------------------
