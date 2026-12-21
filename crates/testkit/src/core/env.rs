@@ -572,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn clone_config_does_not_copy_authorization_mocks() {
+        // The original allows every auth-checked call.
+        let original = TestEnv::with_seed(7);
+        original.env().mock_all_auths();
+        let owner = original.address();
+        let original_id = original.env().register(Vault, ());
+        let original_vault = VaultClient::new(original.env(), &original_id);
+        original_vault.initialize(&owner);
+        assert!(original_vault.try_deposit_checked(&100).is_ok());
+        assert_eq!(original_vault.balance(), 100);
+
+        // The clone starts with default authorization rules, so the same
+        // checked call on its own vault is rejected.
+        let clone = original.clone_config();
+        let clone_owner = clone.address();
+        let clone_id = clone.env().register(Vault, ());
+        let clone_vault = VaultClient::new(clone.env(), &clone_id);
+        clone_vault.initialize(&clone_owner);
+        assert!(clone_vault.try_deposit_checked(&100).is_err());
+        assert_eq!(clone_vault.balance(), 0);
+    }
+
+    #[test]
     fn clone_config_of_a_clone_keeps_the_configuration() {
         let original = TestEnv::with_seed(5).with_ledger_close_interval(3);
         let second = original.clone_config().clone_config();
