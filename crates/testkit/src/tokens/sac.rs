@@ -270,6 +270,53 @@ impl TestToken {
         }
     }
 
+    /// Transfer `amount` base units from `from` to the Stellar account `to`
+    /// with multiplexing routing identifier `muxed_id`.
+    ///
+    /// The base account's balance is credited as usual, and the SAC
+    /// `transfer` event records `muxed_id` as `to_muxed_id` in its data so
+    /// off-chain processors can distinguish multiplexed payments that share
+    /// one account. The transfer is authorized with a mock auth entry for
+    /// `from`, like the failure assertion helpers.
+    ///
+    /// `to` must be a Stellar account (`G...`) address: SAC only supports
+    /// multiplexing for accounts, not contract addresses. As with any classic
+    /// asset transfer, the account must hold a trustline for the asset.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use soroban_sdk::Address;
+    /// use soroban_testkit::core::TestEnv;
+    ///
+    /// let env = TestEnv::new();
+    /// let token = env.token();
+    /// let sender = env.address();
+    /// let recipient =
+    ///     Address::from_str(env.env(), "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF");
+    /// token.mint_raw(&sender, 10);
+    ///
+    /// token.transfer_to_muxed(&sender, &recipient, 4, 1);
+    /// token.assert_balance(&recipient, 4);
+    /// ```
+    pub fn transfer_to_muxed(&self, from: &Address, to: &Address, amount: i128, muxed_id: u64) {
+        use soroban_sdk::testutils::MuxedAddress as _;
+
+        let muxed = soroban_sdk::MuxedAddress::new(to.clone(), muxed_id);
+        let client = TokenClient::new(&self.env, &self.address);
+        client
+            .mock_auths(&[MockAuth {
+                address: from,
+                invoke: &MockAuthInvoke {
+                    contract: &self.address,
+                    fn_name: "transfer",
+                    args: (from.clone(), muxed.clone(), amount).into_val(&self.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .transfer(from, muxed, &amount);
+    }
+
     fn try_transfer(
         &self,
         from: &Address,
@@ -934,5 +981,118 @@ mod tests {
                 token.address()
             )
         );
+    }
+
+    fn account_id(seed: u8) -> soroban_sdk::xdr::AccountId {
+        use soroban_sdk::xdr;
+
+        xdr::AccountId(xdr::PublicKey::PublicKeyTypeEd25519(xdr::Uint256(
+            [seed; 32],
+        )))
+    }
+
+    fn account(env: &TestEnv, seed: u8) -> Address {
+        use soroban_sdk::xdr;
+        use soroban_sdk::TryFromVal;
+
+        Address::try_from_val(
+            env.env(),
+            &xdr::ScVal::Address(xdr::ScAddress::Account(account_id(seed))),
+        )
+        .expect("a valid Stellar account address")
+    }
+
+    /// A token and a classic account recipient holding a trustline for it, as
+    /// a real multiplexed recipient must before a SAC can credit it.
+    fn token_with_account(env: &TestEnv, seed: u8) -> (TestToken, Address) {
+        use soroban_sdk::xdr;
+        use std::rc::Rc;
+
+        let admin = env.address();
+        let sac = env.env().register_stellar_asset_contract_v2(admin.clone());
+        let token = TestToken {
+            env: env.env().clone(),
+            address: sac.address(),
+            admin,
+            total_tracked: Cell::new(0),
+        };
+
+        let recipient_id = account_id(seed);
+        let xdr::Asset::CreditAlphanum4(asset) = sac.asset() else {
+            panic!("test SACs always wrap a credit alphanum4 asset");
+        };
+        let asset = xdr::TrustLineAsset::CreditAlphanum4(asset);
+        let key = xdr::LedgerKey::Trustline(xdr::LedgerKeyTrustLine {
+            account_id: recipient_id.clone(),
+            asset: asset.clone(),
+        });
+        let entry = xdr::LedgerEntry {
+            data: xdr::LedgerEntryData::Trustline(xdr::TrustLineEntry {
+                account_id: recipient_id,
+                asset,
+                balance: 0,
+                limit: i64::MAX,
+                flags: xdr::TrustLineFlags::AuthorizedFlag as u32,
+                ext: xdr::TrustLineEntryExt::V0,
+            }),
+            last_modified_ledger_seq: 0,
+            ext: xdr::LedgerEntryExt::V0,
+        };
+        env.env()
+            .host()
+            .add_ledger_entry(&Rc::new(key), &Rc::new(entry), None)
+            .expect("trustline entry should be accepted");
+
+        (token, account(env, seed))
+    }
+
+    fn recorded_routing_id(env: &TestEnv, token: &TestToken) -> u64 {
+        use soroban_sdk::{symbol_short, Map, Symbol, TryFromVal, Val};
+
+        let data: Map<Symbol, Val> = env
+            .events()
+            .from(&token.address())
+            .with_topic(symbol_short!("transfer"))
+            .decode_one();
+        let key = Symbol::new(env.env(), "to_muxed_id");
+        let id = data
+            .get(key)
+            .expect("muxed transfer event should record to_muxed_id");
+        u64::try_from_val(env.env(), &id).expect("to_muxed_id should decode as u64")
+    }
+
+    #[test]
+    fn transfer_to_muxed_credits_the_base_account_and_records_the_routing_id() {
+        let env = TestEnv::new();
+        let (token, recipient) = token_with_account(&env, 1);
+        let sender = env.address();
+        token.mint_raw(&sender, 100);
+
+        token.transfer_to_muxed(&sender, &recipient, 40, 7);
+        let routing_id = recorded_routing_id(&env, &token);
+
+        assert_eq!(routing_id, 7);
+        token.assert_balance(&sender, 60);
+        token.assert_balance(&recipient, 40);
+    }
+
+    #[test]
+    fn transfer_to_muxed_distinguishes_routing_ids_for_the_same_base_account() {
+        let env = TestEnv::new();
+        let (token, recipient) = token_with_account(&env, 2);
+        let sender = env.address();
+        token.mint_raw(&sender, 100);
+
+        token.transfer_to_muxed(&sender, &recipient, 10, 11);
+        let first_event_id = recorded_routing_id(&env, &token);
+
+        token.transfer_to_muxed(&sender, &recipient, 20, 22);
+        let second_event_id = recorded_routing_id(&env, &token);
+
+        assert_eq!(first_event_id, 11);
+        assert_eq!(second_event_id, 22);
+        assert_ne!(first_event_id, second_event_id);
+        token.assert_balance(&sender, 70);
+        token.assert_balance(&recipient, 30);
     }
 }
