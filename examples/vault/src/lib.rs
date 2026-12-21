@@ -26,6 +26,8 @@ pub enum VaultError {
     /// The amount was negative. Checked deposits and withdrawals reject these
     /// before the balance is touched.
     InvalidAmount = 3,
+    /// The vault has already been initialized.
+    AlreadyInitialized = 3,
 }
 
 /// Emitted whenever `deposit` or `deposit_checked` credits the vault.
@@ -56,9 +58,13 @@ pub struct Vault;
 
 #[contractimpl]
 impl Vault {
-    pub fn initialize(env: Env, owner: Address) {
+    pub fn initialize(env: Env, owner: Address) -> Result<(), VaultError> {
+        if env.storage().instance().has(&DataKey::Owner) {
+            return Err(VaultError::AlreadyInitialized);
+        }
         env.storage().instance().set(&DataKey::Owner, &owner);
         env.storage().instance().set(&DataKey::Balance, &0i128);
+        Ok(())
     }
 
     pub fn owner(env: Env) -> Result<Address, VaultError> {

@@ -22,6 +22,9 @@ The `vault` example is a deliberately buggy Soroban contract used in:
 
 ## Authorized lifecycle
 
+`initialize(owner)` can be called once; later calls return
+`VaultError::AlreadyInitialized` without changing the owner or balance.
+
 `deposit` and `withdraw` remain open (and `withdraw` remains deliberately
 missing its auth check) so the authorization examples have a real bug to
 catch. The `_checked` entry points cover the safe lifecycle:

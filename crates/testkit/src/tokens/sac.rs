@@ -641,6 +641,46 @@ mod tests {
     }
 
     #[test]
+    fn rejected_overdraft_preserves_funded_accounts_and_allows_a_later_transfer() {
+        let env = TestEnv::new();
+        let token = env.token();
+        let alice = env.address();
+        let bob = env.address();
+        token.mint_raw(&alice, 10);
+        token.mint_raw(&bob, 7);
+        let source_before = token.balance(&alice);
+        let destination_before = token.balance(&bob);
+        let minted_before = token.total_tracked();
+        assert_eq!((source_before, destination_before, minted_before), (10, 7, 17));
+
+        token.assert_transfer_fails_with_insufficient_balance(&alice, &bob, source_before + 1);
+
+        assert_eq!(token.balance(&alice), source_before);
+        assert_eq!(token.balance(&bob), destination_before);
+        assert_eq!(token.total_tracked(), minted_before);
+
+        TokenClient::new(env.env(), &token.address())
+            .mock_auths(&[MockAuth {
+                address: &alice,
+                invoke: &MockAuthInvoke {
+                    contract: &token.address(),
+                    fn_name: "transfer",
+                    args: (alice.clone(), bob.clone(), 4_i128).into_val(env.env()),
+                    sub_invokes: &[],
+                },
+            }])
+            .transfer(&alice, soroban_sdk::MuxedAddress::from(bob.clone()), &4);
+
+        assert_eq!(token.balance(&alice), source_before - 4);
+        assert_eq!(token.balance(&bob), destination_before + 4);
+        assert_eq!(
+            token.balance(&alice) + token.balance(&bob),
+            source_before + destination_before
+        );
+        assert_eq!(token.total_tracked(), minted_before);
+    }
+
+    #[test]
     fn insufficient_balance_helper_handles_a_zero_balance() {
         let env = TestEnv::new();
         let token = env.token();
@@ -882,6 +922,44 @@ mod tests {
         ) {
             TokenClient::new(&env, &token).approve(&from, &spender, &amount, &live_until);
         }
+    }
+
+    #[test]
+    fn revoking_one_spender_preserves_the_other_allowance_and_owner_balance() {
+        let env = TestEnv::new();
+        let token = env.token();
+        let owner = env.address();
+        let first_spender = env.address();
+        let second_spender = env.address();
+        let recipient = env.address();
+        token.mint_raw(&owner, 100);
+        let owner_before = token.balance(&owner);
+        let minted_before = token.total_tracked();
+        let token_address = token.address();
+        let client = TokenClient::new(env.env(), &token_address);
+
+        // Authorize every call so the rejected spend exercises the revoked
+        // allowance rather than failing because spender authorization is absent.
+        env.env().mock_all_auths();
+        client.approve(&owner, &first_spender, &30, &1_000);
+        client.approve(&owner, &second_spender, &60, &1_000);
+        assert_eq!(client.allowance(&owner, &first_spender), 30);
+        assert_eq!(client.allowance(&owner, &second_spender), 60);
+
+        client.approve(&owner, &first_spender, &0, &1_000);
+        assert_eq!(client.allowance(&owner, &first_spender), 0);
+        assert_eq!(client.allowance(&owner, &second_spender), 60);
+        assert_eq!(token.balance(&owner), owner_before);
+        assert_eq!(token.total_tracked(), minted_before);
+
+        assert!(client
+            .try_transfer_from(&first_spender, &owner, &recipient, &1)
+            .is_err());
+        assert_eq!(client.allowance(&owner, &first_spender), 0);
+        assert_eq!(client.allowance(&owner, &second_spender), 60);
+        assert_eq!(token.balance(&owner), owner_before);
+        token.assert_balance(&recipient, 0);
+        assert_eq!(token.total_tracked(), minted_before);
     }
 
     #[test]
