@@ -3,7 +3,7 @@
 
 use soroban_sdk::testutils::{Address as _, EnvTestConfig, Events as _, MockAuth, MockAuthInvoke};
 use soroban_sdk::{Address, Env, Event as _, IntoVal, Vec};
-use vault::{Deposited, Vault, VaultClient, Withdrawn};
+use vault::{Deposited, Vault, VaultClient, VaultError, Withdrawn};
 
 fn setup() -> (Env, Address, Address) {
     // No drop snapshots: events are asserted explicitly in the tests.
@@ -196,6 +196,59 @@ fn alternating_operations_match_an_integer_model() {
         assert_eq!(client.balance(), model);
     }
     assert_eq!(model, 1);
+}
+
+#[test]
+fn checked_deposit_rejects_a_negative_amount_without_changing_balance_or_emitting_events() {
+    let (env, _owner, vault_id) = setup();
+    env.mock_all_auths();
+    let client = VaultClient::new(&env, &vault_id);
+    client.deposit_checked(&10);
+    let no_events: [soroban_sdk::xdr::ContractEvent; 0] = [];
+
+    assert!(matches!(
+        client.try_deposit_checked(&-3),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_eq!(env.events().all(), no_events);
+    assert_eq!(client.balance(), 10);
+}
+
+#[test]
+fn checked_withdrawal_rejects_a_negative_amount_without_reversing_the_balance() {
+    let (env, _owner, vault_id) = setup();
+    env.mock_all_auths();
+    let client = VaultClient::new(&env, &vault_id);
+    client.deposit_checked(&10);
+    let no_events: [soroban_sdk::xdr::ContractEvent; 0] = [];
+
+    assert!(matches!(
+        client.try_withdraw_checked(&-3),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_eq!(env.events().all(), no_events);
+    assert_eq!(client.balance(), 10);
+}
+
+#[test]
+fn checked_entry_points_reject_i128_min_without_changing_the_balance() {
+    let (env, _owner, vault_id) = setup();
+    env.mock_all_auths();
+    let client = VaultClient::new(&env, &vault_id);
+    client.deposit_checked(&10);
+    let no_events: [soroban_sdk::xdr::ContractEvent; 0] = [];
+
+    assert!(matches!(
+        client.try_deposit_checked(&i128::MIN),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_eq!(env.events().all(), no_events);
+    assert!(matches!(
+        client.try_withdraw_checked(&i128::MIN),
+        Err(Ok(VaultError::InvalidAmount))
+    ));
+    assert_eq!(env.events().all(), no_events);
+    assert_eq!(client.balance(), 10);
 }
 
 #[test]

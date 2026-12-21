@@ -23,6 +23,9 @@ pub enum DataKey {
 pub enum VaultError {
     NotInitialized = 1,
     InsufficientBalance = 2,
+    /// The amount was negative. Checked deposits and withdrawals reject these
+    /// before the balance is touched.
+    InvalidAmount = 3,
 }
 
 /// Emitted whenever `deposit` or `deposit_checked` credits the vault.
@@ -35,6 +38,17 @@ pub struct Deposited {
 #[contractevent]
 pub struct Withdrawn {
     pub amount: i128,
+}
+
+/// Rejects negative amounts on the checked entry points. A negative deposit or
+/// withdrawal would reverse the operation (withdrawing `-3` raises a balance
+/// of `10` to `13`), so it must never reach the balance update.
+fn require_non_negative(amount: i128) -> Result<(), VaultError> {
+    if amount < 0 {
+        Err(VaultError::InvalidAmount)
+    } else {
+        Ok(())
+    }
 }
 
 #[contract]
@@ -84,6 +98,7 @@ impl Vault {
             .get(&DataKey::Owner)
             .ok_or(VaultError::NotInitialized)?;
         owner.require_auth();
+        require_non_negative(amount)?;
         Self::deposit(env, amount)
     }
 
@@ -115,6 +130,7 @@ impl Vault {
             .get(&DataKey::Owner)
             .ok_or(VaultError::NotInitialized)?;
         owner.require_auth();
+        require_non_negative(amount)?;
         Self::withdraw(env, amount)
     }
 
