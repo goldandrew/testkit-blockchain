@@ -195,6 +195,28 @@ impl TestEnv {
         self.try_advance_secs(duration.as_secs())
     }
 
+    /// Preview the ledger timestamp and sequence produced by advancing by
+    /// `duration`, without changing the ledger clock.
+    ///
+    /// Whole seconds and the environment's close interval are handled by the
+    /// same rounding and checked arithmetic as [`TestEnv::try_advance`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use soroban_testkit::core::TestEnv;
+    /// use std::time::Duration;
+    ///
+    /// let env = TestEnv::new();
+    /// let (timestamp, sequence) = env.preview_advance(Duration::from_secs(12)).unwrap();
+    /// assert_eq!((env.now(), env.sequence()), (0, 0));
+    /// env.advance(Duration::from_secs(12));
+    /// assert_eq!((env.now(), env.sequence()), (timestamp, sequence));
+    /// ```
+    pub fn preview_advance(&self, duration: Duration) -> Result<(u64, u32), TestkitError> {
+        self.preview_advance_secs(duration.as_secs())
+    }
+
     /// Advance the ledger clock by `minutes` minutes (60 seconds each).
     ///
     /// Minutes are fixed-length: this is plain unix-time arithmetic with no
@@ -427,6 +449,24 @@ impl TestEnv {
         Ok(())
     }
 
+    /// Attempt to advance directly to an absolute ledger sequence using the
+    /// configured close interval.
+    ///
+    /// A sequence equal to the current sequence is a no-op. A past sequence
+    /// returns [`TestkitError::Misuse`] and leaves both clock fields unchanged.
+    pub fn try_advance_to_sequence(&self, sequence: u32) -> Result<(), TestkitError> {
+        let current = self.sequence();
+        if sequence < current {
+            return Err(TestkitError::Misuse(format!(
+                "target ledger sequence {sequence} is before the current sequence {current}"
+            )));
+        }
+        if sequence == current {
+            return Ok(());
+        }
+        self.try_advance_ledgers(sequence - current)
+    }
+
     /// Jump to an absolute unix timestamp, advancing the sequence in
     /// proportion to the elapsed time.
     ///
@@ -507,6 +547,30 @@ impl TestEnv {
     /// let observed = env.at(before + 1_000, || env.now());
     /// assert_eq!(observed, before + 1_000);
     /// assert_eq!(env.now(), before);
+    /// ```
+    ///
+    /// `at` restores ledger configuration only. Contract storage written
+    /// inside the scope persists after the scope returns. For example, a
+    /// registered vault deposit remains visible even though the ledger clock
+    /// is restored:
+    ///
+    /// ```
+    /// use soroban_sdk::testutils::Address as _;
+    /// use soroban_sdk::Address;
+    /// use soroban_testkit::core::TestEnv;
+    /// use vault::{Vault, VaultClient};
+    ///
+    /// let env = TestEnv::new();
+    /// let owner = Address::generate(env.env());
+    /// let vault_id = env.env().register(Vault, ());
+    /// let client = VaultClient::new(env.env(), &vault_id);
+    /// client.initialize(&owner);
+    /// let (timestamp, sequence) = (env.now(), env.sequence());
+    ///
+    /// env.at(timestamp + 1_000, || client.deposit(&25));
+    ///
+    /// assert_eq!(client.balance(), 25);
+    /// assert_eq!((env.now(), env.sequence()), (timestamp, sequence));
     /// ```
     pub fn at<T>(&self, timestamp: u64, f: impl FnOnce() -> T) -> T {
         let original = self.env().ledger().get();
@@ -624,6 +688,13 @@ impl TestEnv {
     /// Both new values are computed with overflow checks before either is
     /// written, so a rejected advance leaves the clock untouched.
     fn try_advance_secs(&self, secs: u64) -> Result<(), TestkitError> {
+        let (timestamp, sequence) = self.preview_advance_secs(secs)?;
+        self.env().ledger().set_timestamp(timestamp);
+        self.env().ledger().set_sequence_number(sequence);
+        Ok(())
+    }
+
+    fn preview_advance_secs(&self, secs: u64) -> Result<(u64, u32), TestkitError> {
         let info = self.env().ledger().get();
         let interval = self.ledger_close_interval();
         let ledgers = secs.div_ceil(interval);
@@ -646,10 +717,7 @@ impl TestEnv {
                 info.timestamp
             ))
         })?;
-
-        self.env().ledger().set_timestamp(timestamp);
-        self.env().ledger().set_sequence_number(sequence);
-        Ok(())
+        Ok((timestamp, sequence))
     }
 }
 
@@ -668,6 +736,61 @@ fn calendar_secs(helper: &str, count: u64, secs_per_unit: u64) -> Result<u64, Te
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::Address;
+    use vault::{Vault, VaultClient};
+
+    #[test]
+    fn preview_advance_matches_a_subsequent_custom_interval_advance() {
+        let env = TestEnv::new().with_ledger_close_interval(3);
+        let previewed = env.preview_advance(Duration::from_secs(7)).unwrap();
+        env.advance(Duration::from_secs(7));
+        assert_eq!((env.now(), env.sequence()), previewed);
+    }
+
+    #[test]
+    fn preview_rejected_duration_changes_no_clock_fields() {
+        let env = TestEnv::new();
+        let (timestamp, sequence) = (env.now(), env.sequence());
+        assert!(env.preview_advance(Duration::from_secs(u64::MAX)).is_err());
+        assert_eq!((env.now(), env.sequence()), (timestamp, sequence));
+    }
+
+    #[test]
+    fn advance_to_sequence_moves_future_sequence_and_timestamp() {
+        let env = TestEnv::new().with_ledger_close_interval(3);
+        let target = env.sequence() + 10;
+        env.try_advance_to_sequence(target).unwrap();
+        assert_eq!(env.sequence(), target);
+        assert_eq!(env.now(), 30);
+    }
+
+    #[test]
+    fn advance_to_equal_sequence_is_noop_and_past_sequence_is_rejected() {
+        let env = TestEnv::new();
+        let before = (env.now(), env.sequence());
+        env.try_advance_to_sequence(env.sequence()).unwrap();
+        assert_eq!((env.now(), env.sequence()), before);
+        env.advance_ledgers(1);
+        env.try_advance_to_sequence(0).unwrap_err();
+        assert_eq!(env.sequence(), before.1 + 1);
+        assert_eq!(env.now(), before.0 + LEDGER_CLOSE_TIME_SECS);
+    }
+
+    #[test]
+    fn at_restores_clock_but_persists_vault_writes() {
+        let env = TestEnv::new();
+        let owner = Address::generate(env.env());
+        let vault_id = env.env().register(Vault, ());
+        let client = VaultClient::new(env.env(), &vault_id);
+        client.initialize(&owner);
+        let (timestamp, sequence) = (env.now(), env.sequence());
+
+        env.at(timestamp + 1_000, || client.deposit(&25));
+
+        assert_eq!(client.balance(), 25);
+        assert_eq!((env.now(), env.sequence()), (timestamp, sequence));
+    }
 
     #[test]
     fn advance_moves_timestamp_by_exact_duration() {

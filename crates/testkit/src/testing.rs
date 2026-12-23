@@ -22,9 +22,9 @@ use crate::internal::panic_message;
 /// this module until it is added here too.
 fn prefix_for_code(code: &str) -> Option<&'static str> {
     match code {
-        "TESTKIT_ASSERTION_FAILED" => Some("assertion failed"),
-        "TESTKIT_DECODE_FAILED" => Some("failed to decode value"),
-        "TESTKIT_MISUSE" => Some("misuse of testkit API"),
+        "TESTKIT_ASSERTION_FAILED" => Some("assertion failed: "),
+        "TESTKIT_DECODE_FAILED" => Some("failed to decode value: "),
+        "TESTKIT_MISUSE" => Some("misuse of testkit API: "),
         _ => None,
     }
 }
@@ -106,6 +106,25 @@ mod tests {
         assert_panics_with_code("TESTKIT_MISUSE", || {
             panic!("{}", TestkitError::AssertionFailed("not a misuse".into()));
         });
+    }
+
+    #[test]
+    fn assert_panics_with_code_rejects_lookalike_prefixes() {
+        for (code, message) in [
+            ("TESTKIT_ASSERTION_FAILED", "assertion failedness: detail"),
+            (
+                "TESTKIT_DECODE_FAILED",
+                "failed to decode value-less: detail",
+            ),
+            ("TESTKIT_MISUSE", "misuse of testkit API usage: detail"),
+        ] {
+            let result =
+                std::panic::catch_unwind(|| assert_panics_with_code(code, || panic!("{message}")));
+            assert!(
+                result.is_err(),
+                "{code} accepted lookalike prefix {message:?}"
+            );
+        }
     }
 
     #[test]
